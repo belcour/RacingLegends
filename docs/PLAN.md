@@ -16,9 +16,9 @@ Vulkan. It needs the user's original game data and contains no original code or 
 
 | # | Milestone | Deliverable / test |
 |---|-----------|--------------------|
-| M0 | RE infrastructure | Ghidra project, full decompile export, function index, module map from asserts, CRT/Miles library code identified and excluded |
-| M1 | Asset layer | `.dat` archive reader, PIFF parser, MIP/PBF/SRB → RGBA, 3DO → meshes, `.lyt` parser. `gpltool` CLI to list, extract, and convert (PNG/OBJ) |
-| M2 | Vulkan renderer + viewer | SDL3 window, Vulkan device, texture/mip upload, the 8 poly types, fog, 2D blits. `gplview` free-camera track and car viewer |
+| M0 ✅ | RE infrastructure | Ghidra project, full decompile export, function index, module map from asserts, CRT/Miles library code identified and excluded |
+| M1 ✅ | Asset layer | `.dat` archive reader, PIFF parser, MIP/PBF/SRB → RGBA, 3DO → meshes, `.lyt` parser. `gpltool` CLI to list, extract, and convert (PNG/OBJ) |
+| M2 ✅ | Vulkan renderer + viewer | SDL3 window, Vulkan device, texture/mip upload, the 8 poly types, fog, 2D blits. `gplview` free-camera track and car viewer |
 | M3 | Track model | Track geometry/sections, surface types, `.lp` racing lines, cameras (`.cam`), trackside objects |
 | M4 | Replay playback | Parse `.rpy`, play back car positions on the track. Exercises the track model and car rendering with no physics needed |
 | M5 | Physics | Car model (`.ini`/`.pbf` car data, tyres, suspension, engine, gearbox), fixed timestep loop. **Differential tests**: original-vs-port results on recorded inputs |

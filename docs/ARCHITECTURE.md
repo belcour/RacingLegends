@@ -71,8 +71,12 @@ struct Vertex {         /* screen space */
   (27-byte packed records). Only method 0 (stored) is accepted; all shipped archives use it.
   Lookup is a case-insensitive name compare. `lib.cfg` can redirect to another drive (CD).
 * **BMAP** (`.pbf`, MIP levels): `BMHD` = `u8 format, u32 w, u32 h, u32 stride, u8`, then `DATA`.
-  Format 3 = RGB565, format 5 = ARGB4444 (both verified visually).
-* **MIP** (` MIP`): `MPHD` = `u8 format, u32 log2w, u32 log2h, …, levels`, then one BMAP per level.
+  Formats (all verified visually): 0 = 4-bit indexed (low nibble = left pixel), 1 = 8-bit indexed,
+  2 = 4-bit indexed using the palette's alpha, 3 = RGB565, 5 = ARGB4444.
+  Indexed formats use a `CMAP` chunk of u32 `0xAARRGGBB` entries, either in the MIP (shared by all
+  levels) or in the BMAP.
+* **MIP** (` MIP`): `MPHD` = `u8 format, u32 log2w, u32 log2h, …, levels`, optional `CMAP`, then
+  one BMAP per level (each half the previous size).
 * **SRB** (` SRB` sprite): `SRHD` (floats: scale/size), `SRH2`, followed by a ` MIP`.
 * **3DO4** objects (`obj3d.c`, loader @ 0x4c9e10, parse list @ 0x56ff28): chunks `PREP`(skipped),
   `XYZS` vertices, `NORM` normals, `PLAN` planes, `TEXC`, `STRN` (NUL-separated texture names),
@@ -103,7 +107,51 @@ struct Vertex {         /* screen space */
   | 20, 21 | 16·(n+1) | |
   | 22 | 0x10 + 20·n | |
 
-  Interpreter: `FUN_004c9730` (dispatch via jump table @ 0x570330).
+  Interpreter: `FUN_004c9730` (dispatch via jump table @ 0x570330). Reimplemented in
+  `src/scene/objdraw.c`. Instruction pointers are PRIM byte offsets (`-1` = none); children
+  usually precede their parents and the root is last. Semantics, with `front` meaning
+  `dot(plane.xyz, camera_in_object_space) + plane.w >= 0` (0x4c7880):
+
+  | op | layout (dwords) | behaviour |
+  |----|-----------------|-----------|
+  | 04 | n, child[n] | draw children in order |
+  | 05 | child, flags, … | material: flags 1 = texture (STRN name + ".mip"), 0x10 = n textures (animated), 0x20 = per-car texture slot, 2/4 = extra dword each (4 = mode), 8 = two dwords (e.g. 10, 0.45: specular). Field order: name(s)/slot, f2, f4, f8 |
+  | 06 | plane, child | draw child if front (back-face / BSP cull) |
+  | 07 | plane, a, b | front ? a : b |
+  | 08 | plane, c2..c5 | back: c2,c4,c5; front: c5,c3,c2 |
+  | 09 | plane, c2..c4 | back: c2,c4; front: c4,c3,c2 |
+  | 0a | plane, c2..c4 | back: c2,c3,c4; front: c4,c3,c2 |
+  | 0b | plane, a, b | back: a,b; front: b,a (painter's split) |
+  | 0c | target, n, … | jump |
+  | 0d/13/16 | tx,ty,tz, a,b,c, 1.0, child | transform: object→parent = T·Rz(a)·Ry(b)·Rx(c) (standard right-handed) |
+  | 0e | STRN name, (runtime) | external object: load name + ".3do" and draw its root |
+  | 0f | plane,cell ×4, cell, child, rt×4, n, {x,y,z,child}[n] | track cell: draws `child` (word 10) then entries sorted by distance (far first); the 4 planes clip children; linked cells form the track's spatial graph |
+  | 10 | n, data[n] | data table (track-section lookup), not drawn |
+  | 11 | src, arg, cmp, n, {float thr, child}[n] | switch: src 0 = distance to vertex `arg` (LOD), 3 = animation ticks/arg, 4 = variable; cmp 1 `<=`, 2 `>=`, 3 `==`, 5 = direct index |
+  | 14 | var, value | set variable |
+  | 17 | n, idx[n] | transform these vertices now (see vertex cache) |
+  | 18 | vertex, radius, child | sphere visibility test |
+  | 19 | v[8], child | bounding-box visibility test |
+  | 1b–1e | colour, n, idx[n], [norm[n]], [bgra[n]] | flat / gouraud / lit / lit+gouraud polygon |
+  | 1f–22 | ?, colour, n, uv[n]{f,f}, idx[n], [norm[n]], [bgra[n]] | textured variants |
+
+  Polygon colour: if bit 0x800 of word 0 is set, the colour dword is literal 0xAARRGGBB;
+  otherwise its top byte indexes the current colormap. Per-vertex colours modulate as
+  `c * (m + 1) >> 8`. Textures combine with `GL_MODULATE`.
+
+  **Vertex cache:** a vertex is transformed the first time a polygon uses it during an object's
+  draw (0x4cfbb0 checks the XYZS runtime slot) and that result is reused. Geometry that spans
+  transform frames (suspension arms between chassis and hub) depends on this.
+
+  **HAND**: `{u32 STRN name, u32 PRIM node}` pairs, named nodes the game animates or enters:
+  car `ptach`, `poilp`, `pfuel`, `pvoltage` (gauges), `rfwheel`/`rfhubframe`… (wheels),
+  `head`, `arml`/`armr`, `steer`, `shifter`, and entry points `car`, `cockpit`, `shadow`.
+  The car root just lays these out side by side (20 m offsets) for authoring.
+
+* **Tracks**: `<track>.3do` (root = list of section groups + `0x10` lookup tables) plus
+  `SKY.3DO` (5-vertex dome, ±50.8 km) and `HORIZ.3DO` (10 km textured ring), both centred on the
+  camera and drawn first. External objects (`*.3do`) are placed with op 0x13.
+  Units are meters; x/y is the ground plane, z is up.
 * **`.trk`** (`TRAK`): track section/surface model used by physics. Track visuals are `<track>.3do`.
 * **`.rpy`** (`RPLY` v2): `RPHD`, `WKNF` (weekend), `DRLS`/`DRNT` (drivers), `LPTB`/`LPRO` (laps),
   `RPTP` (telemetry stream).

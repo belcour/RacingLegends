@@ -12,9 +12,10 @@
 #include "assets/piff.h"
 #include "assets/bitmap.h"
 #include "assets/dat.h"
+#include "assets/library.h"
+#include "scene/objdraw.h"
 
 #include <sys/stat.h>
-#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "third_party/stb_image_write.h"
 
 static void dump_piff(const uint8_t *data, size_t size, int depth)
@@ -93,6 +94,49 @@ static int cmd_dat(int argc, char **argv)
     return 0;
 }
 
+/* gpltool 3do <object.3do> <out.obj> <archive.dat>... : run the PRIM program from a camera
+ * high above the object and export the emitted polygons. */
+static int cmd_3do(int argc, char **argv)
+{
+    if (argc < 4) {
+        fprintf(stderr, "usage: gpltool 3do <name.3do> <out.obj> [archive.dat|dir]...\n");
+        return 2;
+    }
+    Library *lib = lib_create();
+    for (int i = 4; i < argc; i++)
+        if (!lib_add_dat(lib, argv[i]) && !lib_add_dir(lib, argv[i]))
+            fprintf(stderr, "warning: cannot add %s\n", argv[i]);
+    const Obj3D *o = lib_object(lib, argv[2]);
+    if (!o) {
+        fprintf(stderr, "cannot load %s\n", argv[2]);
+        return 1;
+    }
+    printf("%s: %d verts, %d normals, %d planes, prim %u bytes\n", argv[2], o->nverts, o->nnorms,
+           o->nplanes, o->prim_size);
+
+    DrawContext ctx = {0};
+    ctx.lib = lib;
+    ctx.camera = v3(0, 0, 10000);
+    ctx.lod_scale = 0.0f; /* highest detail everywhere */
+    ctx.light_dir = v3_norm(v3(0.3f, 0.4f, 1.0f));
+    DrawList dl = {0};
+    Xform id = xf_identity();
+    obj_draw(&ctx, &dl, o, &id);
+    printf("emitted %u polygons, %u triangles\n", dl.polys, dl.count / 3);
+
+    FILE *f = fopen(argv[3], "w");
+    if (!f)
+        return 1;
+    for (uint32_t i = 0; i < dl.count; i++)
+        fprintf(f, "v %f %f %f\n", dl.v[i].pos[0], dl.v[i].pos[1], dl.v[i].pos[2]);
+    for (uint32_t i = 0; i < dl.count; i += 3)
+        fprintf(f, "f %u %u %u\n", i + 1, i + 2, i + 3);
+    fclose(f);
+    drawlist_free(&dl);
+    lib_destroy(lib);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -101,6 +145,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "dat") == 0)
         return cmd_dat(argc, argv);
+    if (strcmp(argv[1], "3do") == 0)
+        return cmd_3do(argc, argv);
 
     uint8_t *data;
     size_t size;

@@ -4,7 +4,7 @@ A native Linux reimplementation of **Grand Prix Legends** (Papyrus, 1998), v1.2.
 SDL3 and Vulkan. You need your own copy of the game; this project contains no original code
 or data.
 
-Status: **M1, asset layer** (see `docs/PLAN.md`, `docs/ARCHITECTURE.md`).
+Status: **M2, Vulkan renderer and viewer** (see `docs/PLAN.md`, `docs/ARCHITECTURE.md`).
 
 ## Build
 
@@ -13,7 +13,20 @@ cmake -S . -B build
 cmake --build build
 ```
 
-Requires SDL3, Vulkan headers and loader, and a C17 compiler.
+Requires SDL3, Vulkan 1.3 (headers, loader, `glslc`), and a C17 compiler.
+
+## Viewer
+
+```sh
+cd /path/to/GPL
+gplview --track daytona
+gplview --car lotus            # cars/cars67/lotus
+```
+
+Right mouse drag = look, WASD = move, Q/E = down/up, Shift = fast, Z = depth buffer on/off
+(off = the original painter's order), F = fog, L = LOD on/off, C = car/cockpit model,
+P = screenshot (`gplview.png`). `--pos X Y Z --look YAW PITCH --frames N --capture out.png`
+render a fixed view non-interactively; `--validation` enables the Vulkan validation layer.
 
 ## Tools
 
@@ -23,6 +36,7 @@ gpltool dat tracks/daytona/daytona.dat               # list an archive
 gpltool dat cars/cars67/lotus/lotus.dat extract out/ # extract it
 gpltool piff objs/checkrd.3do                        # dump a PIFF chunk tree
 gpltool png layout/mainmc67.pbf menu.png             # bitmap / mip / sprite -> PNG
+gpltool 3do daytona.3do out.obj tracks/daytona/daytona.dat  # run PRIM, export OBJ
 ```
 
 Paths are game-relative, and each component is matched case-insensitively.
