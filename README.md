@@ -1,10 +1,16 @@
 # gpl-linux
 
-A native Linux reimplementation of **Grand Prix Legends** (Papyrus, 1998), v1.2.0.2, using
-SDL3 and Vulkan. You need your own copy of the game; this project contains no original code
-or data.
+A cross-platform (Linux, Windows, macOS) reimplementation of **Grand Prix Legends**
+(Papyrus/Sierra, 1998), v1.2.0.2, using SDL3 and Vulkan. The goal is a modern engine (GPU
+rendering, high refresh rates, modern wheels/pedals/gamepads with force feedback) that keeps
+the original's hard simulation exactly as it was. You need your own copy of the game. This
+project contains no original code or data.
 
-Status: **M2, Vulkan renderer and viewer** (see `docs/PLAN.md`, `docs/ARCHITECTURE.md`).
+Status: **M2, Vulkan renderer and viewer**. Development currently happens on Linux.
+
+Docs: `AGENTS.md` (contributor/agent guide, start here), `docs/PLAN.md` (milestones),
+`docs/ARCHITECTURE.md` (original binary and formats), `docs/RE_WORKFLOW.md`
+(reverse-engineering), `docs/MODERNIZATION.md` (what we modernise and what stays faithful).
 
 ## Build
 
@@ -45,6 +51,8 @@ Paths are game-relative, and each component is matched case-insensitively.
 
 `tools/` (git-ignored) holds a portable JDK 25 and Ghidra 12.2. To regenerate the
 decompilation export into `re/out/` (git-ignored):
+
+See `docs/RE_WORKFLOW.md` for the full workflow.
 
 ```sh
 JAVA_HOME=$PWD/tools/jdk tools/ghidra_12.2_PUBLIC/support/analyzeHeadless re/ghidra_proj gpl \

@@ -1,0 +1,16 @@
+# Track physics module (.trk loader, dlong/dlat <-> world, surface queries)
+45f400-467100
+# C++ / UI helpers in the track range, not needed by the simulation (SEH frames, CRect)
+-0045f4a0
+-00464820
+-004649a0
+-00464db0
+-00465010
+-004650f0
+-00465c00
+-00466ec0
+-00466ff0
+-004670e0
+# call-graph closures of the track entry points (math library etc.)
+tree:0045f5c0
+tree:0045fc70

@@ -1,0 +1,6 @@
+# Hand-verified prototypes applied to the Ghidra project by ApplySignatures.java.
+# address<TAB>prototype (name is replaced by the function's current name)
+# x87 helpers next to the multibody runtime (hand-written assembly):
+004a7fc9	float10 FUN_004a7fc9(float y, float x)
+004a7fd6	float10 FUN_004a7fd6(float a, float b)
+004a7feb	float10 FUN_004a7feb(float * table, float x)

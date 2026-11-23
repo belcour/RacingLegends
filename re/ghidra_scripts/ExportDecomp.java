@@ -20,6 +20,8 @@ public class ExportDecomp extends GhidraScript {
 
         PrintWriter all = new PrintWriter(new FileWriter(outDir + "/gpl_all.c"));
         PrintWriter idx = new PrintWriter(new FileWriter(outDir + "/functions.tsv"));
+        PrintWriter gsy = new PrintWriter(new FileWriter(outDir + "/func_globals.tsv"));
+        PrintWriter pro = new PrintWriter(new FileWriter(outDir + "/prototypes.tsv"));
         FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
         int n = 0;
         while (it.hasNext() && !monitor.isCancelled()) {
@@ -30,6 +32,29 @@ public class ExportDecomp extends GhidraScript {
             all.printf("%n/* ==== %s @ %s ==== */%n", f.getName(), f.getEntryPoint());
             if (r != null && r.decompileCompleted()) {
                 all.print(r.getDecompiledFunction().getC());
+                pro.printf("%s\t%s%n", f.getEntryPoint(),
+                        r.getDecompiledFunction().getSignature().replace("\n", " ").replace("\t", " "));
+                java.util.Set<String> seenTok = new java.util.HashSet<>();
+                java.util.ArrayList<ClangNode> toks = new java.util.ArrayList<>();
+                r.getCCodeMarkup().flatten(toks);
+                for (ClangNode cn : toks) {
+                    if (!(cn instanceof ClangVariableToken)) continue;
+                    ClangVariableToken vt = (ClangVariableToken) cn;
+                    ghidra.program.model.pcode.HighVariable hv = vt.getHighVariable();
+                    if (!(hv instanceof ghidra.program.model.pcode.HighGlobal)) continue;
+                    String name = vt.getText();
+                    if (!seenTok.add(name)) continue;
+                    String addr = "";
+                    try {
+                        ghidra.program.model.pcode.HighSymbol hs = hv.getSymbol();
+                        if (hs != null && hs.getStorage() != null && hs.getStorage().getMinAddress() != null)
+                            addr = hs.getStorage().getMinAddress().toString();
+                        else if (hv.getRepresentative() != null)
+                            addr = hv.getRepresentative().getAddress().toString();
+                    } catch (Exception e) { }
+                    gsy.printf("%s\t%s\t%s\t%s\t%d%n", f.getEntryPoint(), name, addr,
+                            hv.getDataType().getDisplayName(), hv.getDataType().getLength());
+                }
             } else {
                 all.println("/* decompile failed */");
             }
@@ -37,6 +62,8 @@ public class ExportDecomp extends GhidraScript {
         }
         all.close();
         idx.close();
+        gsy.close();
+        pro.close();
 
         PrintWriter sx = new PrintWriter(new FileWriter(outDir + "/strings_xrefs.tsv"));
         DataIterator di = currentProgram.getListing().getDefinedData(true);
