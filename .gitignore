@@ -1,0 +1,7 @@
+# Third-party RE tooling (downloaded, not ours)
+/tools/
+# Ghidra project and decompiler output are derived from the copyrighted binary
+/re/ghidra_proj/
+/re/out/
+/build/
+/out/
