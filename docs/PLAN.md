@@ -54,6 +54,11 @@ stand-ins (`src/sim/psys.c`) that call our renderer, asset layer, and SDL3. The 
 selection is the track physics module (0x45f400–0x467100), and selections grow until the
 game boots and drives. Linux/i386 only, dev only, never released.
 
+Status: the player's car (Lotus) drives on Daytona with the original physics, collision
+system, engine and gearbox (`gplsim serve`), shown and driven live in `gpldrive` (Vulkan front
+end, shared-memory link `src/sim/simlink.h`). Not yet: wheel/driver animation, HUD, sound,
+other cars, race logic, menus.
+
 **Phase 2, reimplementation.** Module by module, the translated code is replaced by clean,
 portable C (`src/race/`, `src/ui/`, …), diff-tested against the translated version, which
 serves as the oracle above. The milestones below describe the end state of this phase.

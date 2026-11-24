@@ -56,3 +56,7 @@ target_link_libraries(gpltool PRIVATE gplcore)
 
 add_executable(gplview tools-src/gplview.c)
 target_link_libraries(gplview PRIVATE gplrender)
+
+# Drive a car: Vulkan front end + the 32-bit simulation process (build/sim32/gplsim).
+add_executable(gpldrive tools-src/gpldrive.c)
+target_link_libraries(gpldrive PRIVATE gplrender)

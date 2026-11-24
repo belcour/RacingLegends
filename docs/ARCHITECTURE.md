@@ -156,6 +156,53 @@ struct Vertex {         /* screen space */
 * **`.rpy`** (`RPLY` v2): `RPHD`, `WKNF` (weekend), `DRLS`/`DRNT` (drivers), `LPTB`/`LPRO` (laps),
   `RPTP` (telemetry stream).
 
+## Player-car simulation (as run by the bootstrap)
+
+Findings from getting the original car physics to run (`src/sim/`, `gplsim`). Addresses are
+gpl.exe 1.2.0.2.
+
+* **Timing.** The car is ticked at 36 Hz (`FUN_004a4a20`, called from the per-tick background
+  update `FUN_00452480`) with 8 sub-steps of dt = 1/288 s (constants 0x559530 = dt,
+  0x559538 = dt/2). Each sub-step is a Heun predictor/corrector: `FUN_004a38f0` (inputs,
+  predictor), `FUN_004a41f0` (corrector), `FUN_004a41e0` (derivatives), `FUN_004a4220`
+  (state copy).
+* **Multibody model.** 12 bodies (chassis, fuel, hubs, wheels, engine, clutch, output shaft,
+  head; table 0x547b68, 0x504 bytes each: mass +0x5c, inertia +0x60..0x68), 45 state values at
+  0x78ac80 (chassis x, vx, y, vy, z, vz, quaternion x y z w, angular velocity, then hubs,
+  wheels, drivetrain; engine speed is state[34], rpm = state[34] * 9.549). Hub/wheel masses
+  come from the tyre/wheel records 0x5b1dc8.. (filled by static constructors 0x410ca0..).
+* **Equation compiler.** The equations are "recorded" once (mode 2) and compiled to x87 code
+  (`FUN_004ad250` builds an expression DAG, `FUN_004ae3a0`.. emit). Ops: 0 add, 1 add then
+  `fprem` by 2π (signed remainder), 2 sub, 3 mul, 4 copy, 5 neg, 6 reciprocal (1.0 when
+  (bits & 0x7f000000) == 0), 7 sqrt, 8 sin, 9 cos, 10 min(x, 0), 11 abs, 12 push cell address,
+  13 push value, 14 call (eax = esp → argument block), 15 table lookup `0x4a7feb`
+  {x0, 1/dx, n (int), ?, y[0..n]} (linear, extrapolating). Blocks: 0x7be7d8 predictor,
+  0x7be72c derivatives, 0x7bedf0[4] per-wheel tyre/contact, 0x7bee40 drivetrain,
+  0x7bee00 corrector, 0x7be894 state copy. The bootstrap replays a recorded tape instead.
+* **Road contact goes through the collision system** (object 0x6cc098): the track's 3D model
+  (`<track>.3do`, loaded by the papy loader `FUN_004c9990`) is indexed by its `T<collision`
+  objects (`FUN_004650d0`), the broad phase asks the track for surfaces near each player part
+  (`FUN_004650f0`, cached in a map at +0x3314), contacts are grouped by a flood fill over the
+  contact graph (`FUN_00473070`, `FUN_004723d0`, `FUN_00472160`), and each wheel/surface
+  contact calls `FUN_004708e0` (5 stack arguments), which runs the wheel's contact block via
+  `FUN_0049e300` with the surface plane (normal, offset). Without it the car falls through
+  the road.
+* **Car on track.** The car object (0x6bf080 + i*0x608) must be in the running-order list
+  (links car+4/+8, `FUN_0046bc90`); the pose tracker for the simulation side is
+  0x6bbc40 + i*0x29c (+0x4c pose object given to the collision shapes, +0xe0 physics pose).
+* **Engine and damage.** Per-tick engine model `FUN_0049b8e0` (car+0xc object): power fraction
+  +0x80 (1 − damage), fuel (double) +0x60, oil/water, random failures from `rndUniform`.
+  The papy RNG (0x949d78) is multiplicative: an unseeded (zero) state fails the engine at once.
+* **Controls.** `FUN_004a2770`/`FUN_004a2c90` read control channels (float at
+  0x76b2d8 + ch*8, analog flag 0x76c798 + ch*0x1d): 4 clutch, 5 throttle, 6 brake, 7/8 steer
+  left/right, 0xb/0xc shift down/up, 0x18 starter (animation state machine 0x78adfc 5..7).
+  They are only read when game state 0x5fca4c == 3, the controls-disabled flag 0x78ae14 is
+  clear (`FUN_004a10e0(0)` when entering the car) and the view car (0x5fcc13+0xc) is the
+  player's. Session phase 0x5fca54 == 1 holds the brakes. Gear 0x55d2ec: 0 R, 1 N, 2.. forward.
+* **Setups.** Setup files are PIFF `STGP`; 1.2.0.2 parses versions 2–3 (`FUN_004892c0`).
+  Without a file the car's default setup is used (`FUN_004889c0`); derived values (corner
+  loads etc.) are computed at placement (`FUN_00489f70`).
+
 ## Game data layout expected
 
 `cars\cars67\<team>\{<team>.3do,<team>.dat,*.mip,*.srb}`, `tracks\<name>\{<name>.dat,track.ini,*.lp,…}`,

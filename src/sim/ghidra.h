@@ -138,6 +138,8 @@ static inline bool SBORROW2(int16_t a, int16_t b) { int16_t r; return __builtin_
 #define frndint(x) nearbyintl((long double)(x))
 #define ROUND(x) ((int64_t)llrintl((long double)(x)))
 #define NAN_CHECK(x) isnan((long double)(x))
+#include <math.h>
+#undef NAN /* Ghidra's NAN(x) test replaces the math.h constant here */
 #define NAN(x) isnan((long double)(x))
 #define TRUNC(x) truncl((long double)(x))
 
