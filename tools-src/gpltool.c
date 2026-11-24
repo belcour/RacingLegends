@@ -117,6 +117,8 @@ static int cmd_3do(int argc, char **argv)
     DrawContext ctx = {0};
     ctx.lib = lib;
     ctx.camera = v3(0, 0, 10000);
+    if (getenv("GPLTOOL_CAM"))
+        sscanf(getenv("GPLTOOL_CAM"), "%f,%f,%f", &ctx.camera.x, &ctx.camera.y, &ctx.camera.z);
     ctx.lod_scale = 0.0f; /* highest detail everywhere */
     ctx.light_dir = v3_norm(v3(0.3f, 0.4f, 1.0f));
     DrawList dl = {0};

@@ -7,6 +7,8 @@
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
  *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, Esc = quit.
  *       Free camera: right mouse drag = look, WASD/QE = move.
+ * Test variables: GPLSIM_START="dlong,dlat" (metres), GPLDRIVE_CAMERA=0|1|2,
+ *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +28,7 @@
 #include "assets/bitmap.h"
 #include "assets/library.h"
 #include "scene/objdraw.h"
+#include "scene/trackdraw.h"
 #include "render/vkr.h"
 #include "sim/simlink.h"
 
@@ -296,7 +299,6 @@ int main(int argc, char **argv)
     ctx.lod_scale = 1.0f;
     ctx.light_dir = v3_norm(v3(0.4f, -0.3f, 1.0f));
     DrawList dl = {0};
-    Xform id = xf_identity();
 
     /* wait for the car to be on track */
     printf("starting the simulation (%s)...\n", simexe);
@@ -319,12 +321,18 @@ int main(int argc, char **argv)
     prev = cur;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
     Uint64 cur_time = last, fps_t0 = last;
-    int camera = 0, fps = 0, frame_no = 0; /* 0 chase, 1 cockpit, 2 free */
+    int camera = getenv("GPLDRIVE_CAMERA") ? atoi(getenv("GPLDRIVE_CAMERA")) : 0;
+    int fps = 0, frame_no = 0; /* camera: 0 chase, 1 cockpit, 2 free */
     bool running = true, fog = true, shot = false, mouselook = false;
     float steer = 0.0f, throttle = 0.0f, brake = 0.0f, clutch = 0.0f;
     Vec3 chase_eye = v3(cur.pos[0], cur.pos[1], cur.pos[2] + 3.0f);
     Vec3 free_cam = chase_eye;
     float yaw = 0.0f, pitch = -0.2f;
+    if (getenv("GPLDRIVE_EYE")) { /* free camera start: "x,y,z,yaw,pitch" (degrees) */
+        sscanf(getenv("GPLDRIVE_EYE"), "%f,%f,%f,%f,%f", &free_cam.x, &free_cam.y, &free_cam.z, &yaw, &pitch);
+        yaw *= (float)M_PI / 180.0f;
+        pitch *= (float)M_PI / 180.0f;
+    }
 
     while (running) {
         SDL_Event e;
@@ -444,6 +452,9 @@ int main(int argc, char **argv)
         }
 
         ctx.camera = eye;
+        sim.link->controls.camera[0] = eye.x;
+        sim.link->controls.camera[1] = eye.y;
+        sim.link->controls.camera[2] = eye.z;
         drawlist_reset(&dl);
         Xform bgx = xf_identity();
         bgx.t = eye;
@@ -452,7 +463,13 @@ int main(int argc, char **argv)
         if (horiz)
             obj_draw(&ctx, &dl, horiz, &bgx);
         uint32_t background_count = dl.count;
-        obj_draw(&ctx, &dl, trackobj, &id);
+        TrackView tv = {cur.cam_dlong, cur.track_length, 0.0f};
+        {
+            Vec3 look = v3_sub(target, eye);
+            tv.look_angle = atan2f(look.y, look.x) - atan2f(cur.cam_track_dir[1], cur.cam_track_dir[0]);
+        }
+        track_draw(&ctx, &dl, trackobj, &tv);
+        uint32_t track_count = dl.count - background_count;
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, "shadow"));
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
 
@@ -466,6 +483,7 @@ int main(int argc, char **argv)
         fr.clear[0] = 0.55f; fr.clear[1] = 0.70f; fr.clear[2] = 0.90f;
         fr.depth_test = true;
         fr.background_count = background_count;
+        fr.painter_count = track_count;
         fr.fog = fog;
         fr.fog_color[0] = 0.75f; fr.fog_color[1] = 0.80f; fr.fog_color[2] = 0.85f;
         fr.fog_start = 300.0f;

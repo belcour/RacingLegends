@@ -297,14 +297,30 @@ static void sim_tick(void)
 /* Run `ticks` ticks with the scripted inputs of GPLSIM_INPUT, printing the car's state. */
 static int cmd_drive(const char *track, int car_type, int ticks, const char *setup_file)
 {
-    void *car = sim_start(track, car_type, setup_file, START_DLONG, START_DLAT);
+    float dl = START_DLONG, dt = START_DLAT;
+    if (getenv("GPLSIM_START")) /* "dlong,dlat" in metres */
+        sscanf(getenv("GPLSIM_START"), "%f,%f", &dl, &dt);
+    void *car = sim_start(track, car_type, setup_file, dl, dt);
     if (!car)
         return 1;
     float *state = STATE;
+    if (getenv("GPLSIM_PROFILE")) { /* track surface z along dlong at this dlat */
+        for (float d = 0; d < TRK_LENGTH / UNITS_PER_M; d += 100) {
+            float o[10] = {0};
+            FUN_00462a50(&o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7], &o[8], &o[9], d, dt, 0);
+            printf("dlong %6.0f  xyz %8.2f %8.2f %6.2f  n %.3f %.3f %.3f\n", d, o[0], o[1], o[2], o[3], o[4], o[5]);
+        }
+    }
     const char *script = getenv("GPLSIM_INPUT");
     for (int t = 0; t < ticks; t++) {
         apply_inputs(script, t / 36.0);
         sim_tick();
+        if (getenv("GPLSIM_QUAT") && t % 36 == 35) {
+            float x = state[6], y = state[7], z = state[8], w = state[9];
+            printf("q %g %g %g %g  col2 %.3f %.3f %.3f  row2 %.3f %.3f %.3f\n", x, y, z, w,
+                   2 * x * z + 2 * w * y, 2 * y * z - 2 * w * x, 2 * z * z + 2 * w * w - 1,
+                   2 * x * z - 2 * w * y, 2 * y * z + 2 * w * x, 2 * z * z + 2 * w * w - 1);
+        }
         if (t % 9 == 0) {
             float speed = sqrtf(state[1] * state[1] + state[3] * state[3] + state[5] * state[5]);
             printf("t=%6.3f  pos %9.3f %9.3f %7.3f  vel %8.3f %8.3f %8.3f  %6.1f km/h  rpm %5.0f  gear %d"
@@ -315,6 +331,27 @@ static int cmd_drive(const char *track, int car_type, int ticks, const char *set
         }
     }
     return 0;
+}
+
+/* Track position of a world point (track units). FUN_00460b40 walks from a nearby section
+ * (the game passes the object's previous one); for an arbitrary point, start from the section
+ * that contains it with the smallest lateral offset. */
+static uint32_t track_position(float x, float y, float z, uint32_t out[3])
+{
+    int ix = (int)(x * UNITS_PER_M), iy = (int)(y * UNITS_PER_M);
+    uint32_t best = 0;
+    long long best_lat = -1;
+    for (int sec = 0; sec < TRK_NSECTIONS; sec++) {
+        int dl = 0, lat = 0;
+        if (FUN_004608d0(*(int **)(uintptr_t)(*(uint32_t *)0x6b7fd8 + sec * 4), ix, iy, &dl, &lat) != 0)
+            continue;
+        long long d = llabs((long long)lat - *(int32_t *)0x6b3760);
+        if (best_lat < 0 || d < best_lat) {
+            best_lat = d;
+            best = (uint32_t)sec;
+        }
+    }
+    return FUN_00460b40(best, out, ix, (uint)iy, (uint)(int)(z * UNITS_PER_M));
 }
 
 /* Publish the car's state to the link (seqlock). */
@@ -347,6 +384,24 @@ static void publish(SimLink *link, uint32_t tick)
     s.brake = *(float *)0x78ae0c;
     s.clutch = 1.0f - *(float *)0x78ae10;
     s.steer = *(float *)0x78ac78;
+    /* track positions (FUN_00460b40, as the scene renderer does for its camera) */
+    uint32_t out[3];
+    track_position(st[0], st[2], st[4], out);
+    s.dlong = (int32_t)out[0] / (float)UNITS_PER_M;
+    s.dlat = (int32_t)out[1] / (float)UNITS_PER_M;
+    s.track_length = TRK_LENGTH;
+    if (getenv("GPLSIM_DLDEBUG") && tick % 36 == 0)
+        fprintf(stderr, "car dlong %.1f dlat %.1f at %.1f %.1f %.1f\n", s.dlong, s.dlat, st[0], st[2], st[4]);
+    const float *cp = link->controls.camera;
+    track_position(cp[0], cp[1], cp[2], out);
+    s.cam_dlong = (int32_t)out[0];
+    float a[10] = {0}, b[10] = {0};
+    float d = (int32_t)out[0] / (float)UNITS_PER_M;
+    FUN_00462a50(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &a[8], &a[9], d, 0.0f, 0);
+    FUN_00462a50(&b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &b[8], &b[9], d + 2.0f, 0.0f, 0);
+    float dx = b[0] - a[0], dy = b[1] - a[1], len = sqrtf(dx * dx + dy * dy);
+    s.cam_track_dir[0] = len > 0 ? dx / len : 1.0f;
+    s.cam_track_dir[1] = len > 0 ? dy / len : 0.0f;
     link->seq++;
     __sync_synchronize();
     link->state = s;
@@ -382,8 +437,14 @@ static int cmd_serve(const char *track, int car_type, const char *link_path, con
         fprintf(stderr, "gplsim: bad link file %s\n", link_path);
         return 1;
     }
-    if (!sim_start(track, car_type, setup_file, START_DLONG, START_DLAT))
+    float dl = START_DLONG, dt = START_DLAT;
+    if (getenv("GPLSIM_START")) /* "dlong,dlat" in metres */
+        sscanf(getenv("GPLSIM_START"), "%f,%f", &dl, &dt);
+    if (!sim_start(track, car_type, setup_file, dl, dt))
         return 1;
+    link->controls.camera[0] = STATE[0]; /* until the front end sends its camera */
+    link->controls.camera[1] = STATE[2];
+    link->controls.camera[2] = STATE[4];
     publish(link, 0);
     link->ready = 1;
     pid_t parent = getppid();

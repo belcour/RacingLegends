@@ -22,6 +22,8 @@ typedef struct VkrFrame {
     float fog_color[3];
     float fog_start, fog_end;
     uint32_t background_count; /* leading vertices drawn without depth (sky, horizon) */
+    uint32_t painter_count;    /* next vertices: painter's order, depth written but not tested
+                                  (track: coplanar decals need the original's draw order) */
     const char *capture_path;  /* if set, save this frame as PNG */
 } VkrFrame;
 

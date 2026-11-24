@@ -24,6 +24,7 @@ add_library(gplcore STATIC
   src/assets/obj3d.c
   src/assets/library.c
   src/scene/objdraw.c
+  src/scene/trackdraw.c
   src/third_party/stb_impl.c
 )
 target_include_directories(gplcore PUBLIC src)

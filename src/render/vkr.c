@@ -513,7 +513,8 @@ static bool create_pipeline(Vkr *r)
         .attachmentCount = 1, .pAttachments = &cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                             VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
-                            VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
+                            VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                            VK_DYNAMIC_STATE_DEPTH_COMPARE_OP};
     VkPipelineDynamicStateCreateInfo dy = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = 4, .pDynamicStates = dyn};
@@ -784,6 +785,7 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
     vkCmdSetScissor(cmd, 0, 1, &sc);
     vkCmdSetDepthTestEnable(cmd, fr->depth_test);
     vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
+    vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->layout, 0, 1, &r->dset, 0,
                             NULL);
@@ -813,8 +815,18 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
             vkCmdSetDepthTestEnable(cmd, fr->depth_test);
             vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
         }
-        if (count > bg)
-            vkCmdDraw(cmd, count - bg, 1, bg, 0);
+        uint32_t pt = fr->painter_count < count - bg ? fr->painter_count : count - bg;
+        if (pt) {
+            vkCmdSetDepthTestEnable(cmd, VK_TRUE);
+            vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
+            vkCmdSetDepthWriteEnable(cmd, VK_TRUE);
+            vkCmdDraw(cmd, pt, 1, bg, 0);
+            vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
+            vkCmdSetDepthTestEnable(cmd, fr->depth_test);
+            vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
+        }
+        if (count > bg + pt)
+            vkCmdDraw(cmd, count - bg - pt, 1, bg + pt, 0);
     }
     vkCmdEndRendering(cmd);
 
