@@ -328,6 +328,23 @@ static int cmd_drive(const char *track, int car_type, int ticks, const char *set
                    t / 36.0, state[0], state[2], state[4], state[1], state[3], state[5], speed * 3.6f,
                    (double)(float)FUN_004a46e0(), CURRENT_GEAR - 1, *(float *)0x78ac28,
                    *(float *)0x78ae0c, *(float *)0x78ac78);
+            if (getenv("GPLSIM_WHEELS")) {
+                printf("     yaw %.1f  wheels(+0x40 +0x44 +0x48 +0x4c):", atan2f(2 * (state[9] * state[8] + state[6] * state[7]), 1 - 2 * (state[7] * state[7] + state[8] * state[8])) * 57.29578f);
+                for (int w = 0; w < 4; w++) {
+                    uint8_t *wr = (uint8_t *)(uintptr_t)(0x79b914 + w * 0x111);
+                    printf("  %s %.2f %.2f %.2f %.2f", (const char *[]){"LF", "RF", "LR", "RR"}[w], *(float *)(wr + 0x40),
+                           *(float *)(wr + 0x44), *(float *)(wr + 0x48), *(float *)(wr + 0x4c));
+                }
+                printf("\n");
+            }
+            if (getenv("GPLSIM_STEERDBG"))
+                printf("     ae04 %g ac24 %g ac30 %g ac3c %g  wheel w %g %g %g %g ang %g\n", *(float *)0x78ae04, *(float *)0x78ac24,
+                       *(float *)0x78ac30, *(float *)0x78ac3c, state[18], state[24], state[28], state[32], state[17]);
+            if (getenv("GPLSIM_ENGINE"))
+                printf("     engine in %.3f  power %.3f  fuelP %.2f oilP %.2f  oil %.2f water %.1f oilT %.1f  shift %d/%d override %.2f\n",
+                       *(float *)0x78ac00, *(float *)((uint8_t *)car + 0x8c), *(float *)((uint8_t *)car + 0x64),
+                       *(float *)((uint8_t *)car + 0x58), *(float *)((uint8_t *)car + 0x4c), *(float *)((uint8_t *)car + 0x50),
+                       *(float *)((uint8_t *)car + 0x5c), *(int32_t *)0x78ac7c, *(int32_t *)0x78adfc, *(float *)0x55d2dc);
         }
     }
     return 0;
@@ -402,6 +419,15 @@ static void publish(SimLink *link, uint32_t tick)
     float dx = b[0] - a[0], dy = b[1] - a[1], len = sqrtf(dx * dx + dy * dy);
     s.cam_track_dir[0] = len > 0 ? dx / len : 1.0f;
     s.cam_track_dir[1] = len > 0 ? dy / len : 0.0f;
+    static const int wheel_state[4][3] = {{13, 17, 18}, {19, 23, 24}, {25, 27, 28}, {29, 31, 32}};
+    for (int w = 0; w < 4; w++) { /* FUN_004a20d0 / FUN_004a2160 / FUN_004a2190 */
+        float susp = st[wheel_state[w][0]];
+        susp = susp > 0.2f ? 0.2f : susp < -0.2f ? -0.2f : susp;
+        s.wheel_susp[w] = susp + (float)FUN_0049fc50(w);
+        s.wheel_angle[w] = st[wheel_state[w][1]];
+        s.wheel_rate[w] = st[wheel_state[w][2]];
+    }
+    s.front_steer = *(float *)0x78ac3c;
     link->seq++;
     __sync_synchronize();
     link->state = s;

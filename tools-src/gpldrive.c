@@ -318,6 +318,64 @@ static Xform pose_blend(const Xform *a, const Xform *b, float t)
     return x;
 }
 
+/* ---- car animation (0x46d490 / 0x46d850): wheels and hubs ----------------------------- */
+
+typedef struct CarAnim {
+    const Obj3D *obj;
+    uint32_t wheel[4], hub[4];
+    const Obj3D *tyre[4][3]; /* <car letter><lf|rf|lr|rr>tire<0..2>.3do */
+    NodeOverride ov[8];
+} CarAnim;
+
+static void caranim_init(CarAnim *a, Library *lib, const Obj3D *obj, const char *car)
+{
+    static const char *wheel[4] = {"lfwheel", "rfwheel", "lrwheel", "rrwheel"};
+    static const char *hub[4] = {"lfhubframe", "rfhubframe", "lrhubframe", "rrhubframe"};
+    static const char *pos[4] = {"lf", "rf", "lr", "rr"};
+    a->obj = obj;
+    for (int w = 0; w < 4; w++) {
+        a->wheel[w] = obj3d_handle(obj, wheel[w]);
+        a->hub[w] = obj3d_handle(obj, hub[w]);
+        for (int f = 0; f < 3; f++) {
+            char name[64];
+            snprintf(name, sizeof name, "%c%stire%d.3do", car[0], pos[w], f);
+            a->tyre[w][f] = lib_object(lib, name);
+        }
+    }
+}
+
+/* Overrides for this frame; `blend` (0..1) advances the spin angles towards the next tick. */
+static int caranim_update(CarAnim *a, const SimLinkState *s, float blend)
+{
+    int n = 0;
+    for (int w = 0; w < 4; w++) {
+        float rate = fabsf(s->wheel_rate[w]);
+        int frame = rate < 20.0f ? 0 : rate < 60.0f ? 1 : 2; /* 0x46d290 */
+        if (a->wheel[w] != UINT32_MAX) {
+            NodeOverride *o = &a->ov[n++];
+            memset(o, 0, sizeof *o);
+            o->obj = a->obj;
+            o->node = a->wheel[w];
+            o->mask = 1u << 4; /* spin about the axle */
+            o->param[4] = s->wheel_angle[w] + s->wheel_rate[w] * blend / 36.0f;
+            o->child = a->tyre[w][frame];
+        }
+        if (a->hub[w] != UINT32_MAX) {
+            NodeOverride *o = &a->ov[n++];
+            memset(o, 0, sizeof *o);
+            o->obj = a->obj;
+            o->node = a->hub[w];
+            o->mask = 1u << 2; /* suspension travel */
+            o->param[2] = s->wheel_susp[w];
+            if (w < 2) { /* steering */
+                o->mask |= 1u << 3;
+                o->param[3] = s->front_steer;
+            }
+        }
+    }
+    return n;
+}
+
 static float approach(float v, float target, float rate, float dt)
 {
     if (v < target)
@@ -409,6 +467,8 @@ int main(int argc, char **argv)
     ctx.lod_scale = 1.0f;
     ctx.light_dir = v3_norm(v3(0.4f, -0.3f, 1.0f));
     DrawList dl = {0};
+    CarAnim anim = {0};
+    caranim_init(&anim, app.lib, carobj, car);
 
     /* wait for the car to be on track */
     printf("starting the simulation (%s)...\n", simexe);
@@ -581,8 +641,11 @@ int main(int argc, char **argv)
             tv.look_angle = atan2f(look.y, look.x) - atan2f(cur.cam_track_dir[1], cur.cam_track_dir[0]);
         }
         track_draw(&ctx, &dl, trackobj, &tv);
+        ctx.overrides = anim.ov;
+        ctx.noverrides = caranim_update(&anim, &cur, alpha);
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, "shadow"));
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
+        ctx.noverrides = 0;
 
         int w, h;
         SDL_GetWindowSizeInPixels(win, &w, &h);

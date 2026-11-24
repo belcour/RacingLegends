@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define SIMLINK_MAGIC 0x4b4e4c53u /* "SLNK" */
-#define SIMLINK_VERSION 2
+#define SIMLINK_VERSION 3
 
 enum {
     SIMLINK_SHIFT_UP = 1u << 0,   /* buttons: held while pressed */
@@ -30,6 +30,11 @@ typedef struct SimLinkState {
     int32_t track_length;  /* track units (1/500 inch) */
     int32_t cam_dlong;     /* track position of controls.camera, track units */
     float cam_track_dir[2]; /* track direction (xy, unit) at cam_dlong */
+    /* wheels LF, RF, LR, RR (as the game's car animation, 0x46d490) */
+    float wheel_angle[4];  /* spin angle, radians */
+    float wheel_rate[4];   /* spin rate, rad/s (picks the tyre model: <20, <60, faster) */
+    float wheel_susp[4];   /* hub frame z offset, metres */
+    float front_steer;     /* front wheel steering angle, radians (+ = left) */
 } SimLinkState;
 
 typedef struct SimLinkControls {

@@ -26,6 +26,17 @@ typedef struct DrawList {
 /* Maps a texture file name ("armco_s.mip") to a renderer texture id (0 = none). */
 typedef uint32_t (*TextureResolver)(void *user, const char *mip_name);
 
+/* Per-frame changes to an XFORM node, as the game animates car parts (wheels, hubs): replace
+ * some of its six parameters (tx, ty, tz, rot z, rot y, rot x) and/or draw another object's
+ * root instead of the node's child (the game hangs the current tyre model under each wheel). */
+typedef struct NodeOverride {
+    const Obj3D *obj; /* object whose PRIM holds the node */
+    uint32_t node;
+    uint32_t mask;    /* bit k set: param[k] replaces parameter k */
+    float param[6];
+    const Obj3D *child;
+} NodeOverride;
+
 typedef struct DrawContext {
     Library *lib;
     TextureResolver resolve_texture;
@@ -35,6 +46,8 @@ typedef struct DrawContext {
     float lod_scale;  /* multiplies distances for LOD switches (1 = original) */
     Vec3 light_dir;   /* world space, normalised, towards the light */
     uint32_t vars[1024];
+    const NodeOverride *overrides;
+    int noverrides;
 } DrawContext;
 
 void drawlist_reset(DrawList *dl);

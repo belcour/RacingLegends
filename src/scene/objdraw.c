@@ -243,11 +243,30 @@ static Xform make_xform(float tx, float ty, float tz, float a, float b, float c)
 
 static void exec_xform(Walker *w, uint32_t off)
 {
-    Xform local = make_xform(WF(w, off, 1), WF(w, off, 2), WF(w, off, 3), WF(w, off, 4),
-                             WF(w, off, 5), WF(w, off, 6));
+    float p[6];
+    for (int k = 0; k < 6; k++)
+        p[k] = WF(w, off, 1 + k);
+    const NodeOverride *ov = NULL;
+    for (int i = 0; i < w->ctx->noverrides; i++)
+        if (w->ctx->overrides[i].obj == w->obj && w->ctx->overrides[i].node == off)
+            ov = &w->ctx->overrides[i];
+    if (ov)
+        for (int k = 0; k < 6; k++)
+            if (ov->mask & (1u << k))
+                p[k] = ov->param[k];
+    Xform local = make_xform(p[0], p[1], p[2], p[3], p[4], p[5]);
     Walker sub = *w;
     sub.xf = xf_mul(&w->xf, &local);
     sub.cam = xf_apply_inv(&local, w->cam);
+    if (ov && ov->child) {
+        VertCache vc = {0};
+        vc_begin(&vc, ov->child->nverts);
+        sub.obj = ov->child;
+        sub.vc = &vc;
+        exec(&sub, ov->child->root);
+        vc_free(&vc);
+        return;
+    }
     child(&sub, W(w, off, 8));
 }
 
