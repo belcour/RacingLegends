@@ -6,10 +6,12 @@
  *
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
  *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, H = help,
+ *       G = renderer debug view (G-buffer channels), L = PBR lighting preview,
  *       Esc = quit. The key list is shown in the top-left corner.
  *       Free camera: right mouse drag = look, WASD/QE = move.
  * Test variables: GPLSIM_START="dlong,dlat" (metres), GPLDRIVE_CAMERA=0|1|2,
- *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1.
+ *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1,
+ *                 GPLDRIVE_VIEW=0..6 (debug view, see VkrFrame), GPLDRIVE_PBR=1.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,6 +190,8 @@ static const char HELP_TEXT[] =
     "C          camera: chase / cockpit / free\n"
     "           (free: right drag + WASD/QE)\n"
     "F          fog\n"
+    "G          debug view (G-buffer)\n"
+    "L          PBR lighting preview\n"
     "P          screenshot\n"
     "H          hide this help\n"
     "Esc        quit";
@@ -494,6 +498,8 @@ int main(int argc, char **argv)
     int camera = getenv("GPLDRIVE_CAMERA") ? atoi(getenv("GPLDRIVE_CAMERA")) : 0;
     int fps = 0, frame_no = 0; /* camera: 0 chase, 1 cockpit, 2 free */
     bool running = true, fog = true, shot = false, mouselook = false, show_help = true;
+    int debug_view = getenv("GPLDRIVE_VIEW") ? atoi(getenv("GPLDRIVE_VIEW")) : 0;
+    bool pbr_preview = getenv("GPLDRIVE_PBR") && atoi(getenv("GPLDRIVE_PBR"));
     Help help = help_create(app.vkr);
     float steer = 0.0f, throttle = 0.0f, brake = 0.0f, clutch = 0.0f;
     Vec3 chase_eye = v3(cur.pos[0], cur.pos[1], cur.pos[2] + 3.0f);
@@ -518,6 +524,8 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_F) fog = !fog;
                 if (e.key.key == SDLK_P) shot = true;
                 if (e.key.key == SDLK_H) show_help = !show_help;
+                if (e.key.key == SDLK_G && !e.key.repeat) debug_view = (debug_view + 1) % 7;
+                if (e.key.key == SDLK_L && !e.key.repeat) pbr_preview = !pbr_preview;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (e.button.button == SDL_BUTTON_RIGHT) {
@@ -661,6 +669,8 @@ int main(int argc, char **argv)
         fr.reverse_z = true;
         fr.order_bias = 1e-7f;
         fr.background_count = background_count;
+        fr.debug_view = debug_view;
+        fr.pbr_preview = pbr_preview;
         fr.overlay_start = dl.count;
         if (show_help)
             help_draw(&help, &dl, w, h);

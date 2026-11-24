@@ -56,8 +56,10 @@ game boots and drives. Linux/i386 only, dev only, never released.
 
 Status: the player's car (Lotus) drives on Daytona with the original physics, collision
 system, engine and gearbox (`gplsim serve`), shown and driven live in `gpldrive` (Vulkan front
-end, shared-memory link `src/sim/simlink.h`). Not yet: wheel/driver animation, HUD, sound,
-other cars, race logic, menus.
+end, shared-memory link `src/sim/simlink.h`), with wheel and suspension animation. The
+renderer is deferred (visibility buffer → configurable G-buffer → shading), the base for
+PBR (`docs/MODERNIZATION.md` §3). Not yet: driver animation, HUD, sound, other cars, race
+logic, menus, PBR materials/lighting.
 
 **Phase 2, reimplementation.** Module by module, the translated code is replaced by clean,
 portable C (`src/race/`, `src/ui/`, …), diff-tested against the translated version, which

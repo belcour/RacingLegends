@@ -1,0 +1,83 @@
+#version 450
+/* Deferred shading: G-buffer + depth -> HDR scene colour (lighting, fog, debug views). */
+#include "common.glsl"
+#include "gbuffer.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 3, r32ui) uniform readonly uimage2D vis_image;
+layout(set = 1, binding = 4) uniform sampler2D depth_tex;
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D scene_color;
+
+const float PI = 3.14159265;
+
+/* GGX / Smith / Schlick (metallic-roughness) */
+vec3 shade_pbr(GSurface s, vec3 v)
+{
+    vec3 n = s.normal, l = frame.sun_dir.xyz, h = normalize(l + v);
+    float nl = max(dot(n, l), 0.0), nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    float a = max(s.roughness * s.roughness, 1e-3), a2 = a * a;
+    float d = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+    float k = (s.roughness + 1.0) * (s.roughness + 1.0) / 8.0;
+    float g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
+    vec3 f0 = mix(vec3(0.16 * s.specular * s.specular), s.albedo, s.metallic);
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    vec3 spec = d * g * f / max(4.0 * nl * nv, 1e-4);
+    vec3 diffuse = (1.0 - f) * (1.0 - s.metallic) * s.albedo / PI;
+    vec3 direct = (diffuse + spec) * frame.sun_color.rgb * nl;
+    vec3 ambient = frame.ambient.rgb * s.albedo * (1.0 - s.metallic) * s.ao;
+    return direct + ambient + s.emissive;
+}
+
+uint hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(frame.screen.x) || p.y >= int(frame.screen.y))
+        return;
+    GSurface s = gbuffer_load(p);
+    float depth = texelFetch(depth_tex, p, 0).r;
+    bool reversed = frame.camera.w > 0.5;
+    bool no_depth = reversed ? depth <= 0.0 : depth >= 1.0;
+
+    vec3 pos = frame.camera.xyz, v = vec3(0.0, 0.0, 1.0);
+    float dist = 1e9;
+    if (!no_depth && s.shading != SHADING_BACKGROUND) {
+        vec2 ndc = (vec2(p) + 0.5) * 2.0 * frame.screen.zw - 1.0;
+        vec4 wp = frame.inv_viewproj * vec4(ndc, depth, 1.0);
+        pos = wp.xyz / wp.w;
+        dist = distance(pos, frame.camera.xyz);
+        v = normalize(frame.camera.xyz - pos);
+    }
+
+    vec3 color;
+    if (s.shading == SHADING_EMPTY)
+        color = frame.clear_color.rgb;
+    else if (s.shading == SHADING_PBR || (frame.options.y != 0u && s.shading == SHADING_UNLIT))
+        color = shade_pbr(s, v);
+    else
+        color = s.albedo + s.emissive;
+    if (s.shading != SHADING_EMPTY)
+        color = mix(color, frame.fog_color.rgb, fog_factor(dist));
+
+    switch (frame.options.x) { /* debug views */
+    case 1u: color = s.albedo; break;
+    case 2u: color = s.normal * 0.5 + 0.5; break;
+    case 3u: color = vec3(s.roughness, s.metallic, s.ao); break;
+    case 4u: color = vec3(no_depth ? 0.0 : clamp(1.0 - log2(dist + 1.0) / 12.0, 0.0, 1.0)); break;
+    case 5u: {
+        uint id = imageLoad(vis_image, p).x;
+        uint h = hash(id);
+        color = id == 0u ? vec3(0.0) : vec3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0;
+        break;
+    }
+    case 6u: color = s.shading == SHADING_EMPTY ? vec3(0.0) : s.shading == SHADING_UNLIT ? vec3(0.2, 0.6, 1.0)
+                   : s.shading == SHADING_PBR ? vec3(1.0, 0.6, 0.2) : vec3(0.5); break;
+    default: break;
+    }
+    imageStore(scene_color, p, vec4(color, 1.0));
+}

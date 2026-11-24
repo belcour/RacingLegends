@@ -1,0 +1,89 @@
+#version 450
+/* Visibility buffer -> G-buffer: rebuild each pixel's surface from its triangle (vertex fetch,
+ * perspective-correct barycentrics and their screen derivatives for texture filtering). */
+#include "common.glsl"
+#include "gbuffer.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 3, r32ui) uniform readonly uimage2D vis_image;
+
+struct Bary {
+    vec3 l;   /* barycentrics */
+    vec3 ddx; /* per pixel in x */
+    vec3 ddy; /* per pixel in y */
+};
+
+/* Barycentrics of the pixel centre in a clip-space triangle (after "The Forge" visibility
+ * buffer, Schied & Dachsbacher derivatives). Vulkan NDC: y points down like pixel rows. */
+Bary barycentrics(vec4 c0, vec4 c1, vec4 c2, vec2 ndc, vec2 size)
+{
+    vec3 inv_w = 1.0 / vec3(c0.w, c1.w, c2.w);
+    vec2 n0 = c0.xy * inv_w.x, n1 = c1.xy * inv_w.y, n2 = c2.xy * inv_w.z;
+    float inv_det = 1.0 / determinant(mat2(n2 - n1, n0 - n1));
+    vec3 ddx = vec3(n1.y - n2.y, n2.y - n0.y, n0.y - n1.y) * inv_det * inv_w;
+    vec3 ddy = vec3(n2.x - n1.x, n0.x - n2.x, n1.x - n0.x) * inv_det * inv_w;
+    float ddx_sum = dot(ddx, vec3(1.0)), ddy_sum = dot(ddy, vec3(1.0));
+    vec2 d = ndc - n0;
+    float interp_inv_w = inv_w.x + d.x * ddx_sum + d.y * ddy_sum;
+    float interp_w = 1.0 / interp_inv_w;
+    Bary b;
+    b.l = interp_w * vec3(inv_w.x + d.x * ddx.x + d.y * ddy.x, d.x * ddx.y + d.y * ddy.y,
+                          d.x * ddx.z + d.y * ddy.z);
+    float sx = 2.0 / size.x, sy = 2.0 / size.y;
+    ddx *= sx;
+    ddy *= sy;
+    ddx_sum *= sx;
+    ddy_sum *= sy;
+    float w_dx = 1.0 / (interp_inv_w + ddx_sum), w_dy = 1.0 / (interp_inv_w + ddy_sum);
+    b.ddx = w_dx * (b.l * interp_inv_w + ddx) - b.l;
+    b.ddy = w_dy * (b.l * interp_inv_w + ddy) - b.l;
+    return b;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(frame.screen.x) || p.y >= int(frame.screen.y))
+        return;
+    GSurface s;
+    s.albedo = vec3(0.0);
+    s.alpha = 0.0;
+    s.normal = vec3(0.0, 0.0, 1.0);
+    s.shading = SHADING_EMPTY;
+    s.roughness = 1.0;
+    s.metallic = 0.0;
+    s.ao = 1.0;
+    s.specular = 0.5;
+    s.emissive = vec3(0.0);
+    uint id = imageLoad(vis_image, p).x;
+    if (id == 0u) {
+        gbuffer_store(p, s);
+        return;
+    }
+    uint tri = id - 1u;
+    Vertex a = fetch_vertex(tri * 3u), b = fetch_vertex(tri * 3u + 1u), c = fetch_vertex(tri * 3u + 2u);
+    vec2 ndc = (vec2(p) + 0.5) * 2.0 * frame.screen.zw - 1.0;
+    Bary w = barycentrics(frame.viewproj * vec4(a.pos, 1.0), frame.viewproj * vec4(b.pos, 1.0),
+                          frame.viewproj * vec4(c.pos, 1.0), ndc, frame.screen.xy);
+
+    vec2 uv = w.l.x * a.uv + w.l.y * b.uv + w.l.z * c.uv;
+    vec2 uv_dx = w.ddx.x * a.uv + w.ddx.y * b.uv + w.ddx.z * c.uv;
+    vec2 uv_dy = w.ddy.x * a.uv + w.ddy.y * b.uv + w.ddy.z * c.uv;
+    vec4 color = w.l.x * a.color + w.l.y * b.color + w.l.z * c.color;
+    vec4 texel = textureGrad(textures[nonuniformEXT(a.tex)], uv, uv_dx, uv_dy);
+    vec3 pos = w.l.x * a.pos + w.l.y * b.pos + w.l.z * c.pos;
+
+    vec3 n = cross(b.pos - a.pos, c.pos - a.pos);
+    n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+    if (dot(n, frame.camera.xyz - pos) < 0.0)
+        n = -n; /* the original draws both sides */
+
+    vec4 base = color * texel;
+    s.albedo = base.rgb;
+    s.alpha = base.a;
+    s.normal = n;
+    /* The original art carries its lighting in the vertex colours: unlit until materials exist. */
+    s.shading = tri * 3u < frame.options.z ? SHADING_BACKGROUND : SHADING_UNLIT;
+    s.roughness = 0.8;
+    gbuffer_store(p, s);
+}

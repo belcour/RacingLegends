@@ -35,12 +35,14 @@ set_source_files_properties(src/third_party/stb_impl.c PROPERTIES COMPILE_OPTION
 set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_INCS)
-foreach(sh poly.vert poly.frag)
+set(SHADER_HEADERS ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/gbuffer.glsl
+    ${CMAKE_SOURCE_DIR}/shaders/gbuffer_layout.h)
+foreach(sh geom.vert vis.frag forward.frag resolve.comp deferred.comp fullscreen.vert composite.frag)
   add_custom_command(
     OUTPUT ${SHADER_OUT}/${sh}.inc
-    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c -o ${SHADER_OUT}/${sh}.inc
-            ${CMAKE_SOURCE_DIR}/shaders/${sh}
-    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${sh}
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c -I ${CMAKE_SOURCE_DIR}/shaders
+            -o ${SHADER_OUT}/${sh}.inc ${CMAKE_SOURCE_DIR}/shaders/${sh}
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${sh} ${SHADER_HEADERS}
     COMMENT "glslc ${sh}")
   list(APPEND SHADER_INCS ${SHADER_OUT}/${sh}.inc)
 endforeach()
@@ -49,7 +51,7 @@ add_custom_target(shaders DEPENDS ${SHADER_INCS})
 # Vulkan renderer.
 add_library(gplrender STATIC src/render/vkr.c)
 add_dependencies(gplrender shaders)
-target_include_directories(gplrender PRIVATE ${SHADER_OUT})
+target_include_directories(gplrender PRIVATE ${SHADER_OUT} ${CMAKE_SOURCE_DIR}/shaders)
 target_link_libraries(gplrender PUBLIC gplcore PkgConfig::SDL3 Vulkan::Vulkan)
 
 add_executable(gpltool tools-src/gpltool.c)

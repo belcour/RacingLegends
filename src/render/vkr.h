@@ -1,8 +1,12 @@
 #ifndef GPL_RENDER_VKR_H
 #define GPL_RENDER_VKR_H
 
-/* Vulkan renderer: draws the game's polygon stream (scene/objdraw DrawVertex triangles) in
- * submission order with one bindless draw per frame. */
+/* Vulkan renderer for the game's polygon stream (scene/objdraw DrawVertex triangles).
+ *
+ * Frame: visibility buffer (triangle ids + depth, opaque and alpha-tested polygons) ->
+ * G-buffer resolve (compute; layout in shaders/gbuffer_layout.h, packing in
+ * shaders/gbuffer.glsl) -> deferred shading (compute, HDR) -> forward pass for translucent
+ * polygons -> composite to the swapchain -> 2D overlay. */
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -28,6 +32,13 @@ typedef struct VkrFrame {
     uint32_t overlay_start;    /* vertices from here on: 2D overlay in NDC (no depth, no fog);
                                   0 = none */
     const char *capture_path;  /* if set, save this frame as PNG */
+    /* deferred shading */
+    int debug_view;            /* 0 final, 1 albedo, 2 normal, 3 material, 4 depth,
+                                  5 triangle ids, 6 shading model */
+    bool pbr_preview;          /* light the unlit (original) surfaces with the PBR model */
+    Vec3 sun_dir;              /* towards the sun; zero = default */
+    float sun_color[3];        /* radiance; all zero = default */
+    float ambient[3];
 } VkrFrame;
 
 Vkr *vkr_create(SDL_Window *window, bool validation);

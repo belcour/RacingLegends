@@ -54,8 +54,40 @@ Portability checklist for every change:
 
 ## 3. Rendering (`src/render`, `src/scene`)
 
-Today: Vulkan 1.3, one bindless draw of the PRIM interpreter's triangle stream, in the
-original painter's order, with optional depth test, fog, LOD toggle.
+Today: Vulkan 1.3, the PRIM interpreter's triangle stream (bindless textures), with optional
+depth test (reversed-Z plus a per-polygon order bias for coplanar decals), fog, LOD toggle.
+The target is a fully physically based engine. The frame (`src/render/vkr.c`) is
+deferred:
+
+1. **Visibility buffer** (graphics): every opaque fragment writes its triangle index + 1
+   (R32_UINT) and depth. Sky/horizon first without depth.
+2. **G-buffer resolve** (compute, `resolve.comp`): per pixel, fetch the triangle's three
+   vertices from the vertex buffer (bound as a storage buffer), compute perspective-correct
+   barycentrics and their screen derivatives (`textureGrad`), and write a `GSurface`.
+3. **Deferred shading** (compute, `deferred.comp`): G-buffer + depth → HDR (RGBA16F) scene
+   colour. Applies fog and the debug views. Has a GGX/Smith/Schlick sun + ambient model,
+   used for `SHADING_PBR` surfaces (and for everything with the PBR preview on).
+4. **Forward pass**: fragments that need blending, in submission order, over the shaded
+   scene: polygons with vertex alpha < 1 or soft-alpha textures, plus *partly covered
+   fragments* of cut-out textures (filtered edges, distant fence mips), so they blend like
+   the original instead of aliasing under an alpha test. `vis.frag` and `forward.frag`
+   sample identically, so each fragment lands in exactly one pass. In painter's mode (no
+   depth test) a forward fragment is hidden when the visibility id names a later polygon.
+5. **Composite** to the swapchain (no tone curve yet: the original art is authored for
+   non-linear output), then the 2D overlay.
+
+**Changing the G-buffer:** the targets are listed once in `shaders/gbuffer_layout.h`
+(X-macro used by both `vkr.c` and the GLSL). The packing lives only in
+`shaders/gbuffer.glsl` (`gbuffer_store` / `gbuffer_load`), so edit the list, those two
+functions and, if needed, the `GSurface` struct. Today: albedo+alpha (RGBA8), world normal +
+shading model (RGBA16F), roughness/metallic/ao/specular (RGBA8), emissive (RGBA16F).
+
+Current state is visual parity: the original art has its lighting baked into vertex
+colours, so every surface is `SHADING_UNLIT` (albedo = texture × vertex colour) with a face
+normal. Next steps: smooth normals in `DrawVertex` (3DO NORM data), unlit albedo from
+`objdraw`, material assignment per texture, then real lighting and tone mapping.
+Debug views (`VkrFrame.debug_view`, `G` in gpldrive): albedo, normal, material, depth,
+triangle ids, shading model.
 
 Keep faithful: geometry, textures, colours, colormaps, LOD switch semantics, animated
 switches, and track cell visibility. These define what the track *is*.

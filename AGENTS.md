@@ -67,7 +67,8 @@ CMakeLists.txt        build (targets: gplcore, gplrender, gpltool, gplview, shad
 src/core/             fs (case-insensitive game-relative paths), bytes.h (LE readers), vecmath.h
 src/assets/           piff, dat (libfile archives), bitmap (BMAP/MIP/SRB → RGBA), obj3d (3DO4), library (search path + cache)
 src/scene/            objdraw: PRIM display-list interpreter → world-space triangles in painter's order
-src/render/           vkr: Vulkan 1.3 renderer (bindless, one draw per frame), shaders in /shaders
+src/render/           vkr: Vulkan 1.3 deferred renderer (visibility buffer → G-buffer → shading;
+                      docs/MODERNIZATION.md §3), shaders in /shaders
 src/platform/         (empty) SDL3 window/input/haptics/audio glue goes here
 src/sim/              dev-only bootstrap: i386 runtime for decompiler-translated code (see §6)
 src/third_party/      vendored single-header libs (stb_image_write)
