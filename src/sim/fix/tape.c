@@ -196,3 +196,25 @@ void tape_dump_calls(void)
     }
 }
 int tape_blocks(void) { return g_nblocks; }
+
+/* 0x4a7feb: table lookup used by the physics (op 15): table = {x0, 1/dx, n (int), ?, y[0..n]}.
+ * Linear interpolation, extrapolating below 0 and above n. The index is rounded with the FPU
+ * mode (fist, round to nearest); n is an integer field, which the decompilation converted
+ * numerically ((int)table[2]). */
+float10 FUN_004a7feb(float *table, float x)
+{
+    long double f = ((long double)x - table[0]) * table[1];
+    int n = *(int32_t *)&table[2];
+    int i = (int)rintl(f);
+    long double fi;
+    if (i < 0) {
+        i = 0;
+        fi = 0.0L;
+    } else if (i > n) {
+        i = n;
+        fi = (long double)n;
+    } else {
+        fi = (long double)i;
+    }
+    return (float10)(((long double)table[i + 4] - table[i + 3]) * (f - fi) + table[i + 3]);
+}

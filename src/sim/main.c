@@ -73,6 +73,39 @@ int bgRequestFGAction(void *fn, void *a, void *b) { ((void (*)(void *, void *))G
 void FUN_004a4a20(undefined4 get_car, undefined4 next_car); /* src/sim/fix/tick_fix.c */
 
 #define PLAYER_INDEX (*(int16_t *)0x5fcb5a)
+#define GAME_STATE (*(int32_t *)0x5fca4c)    /* FUN_004510e0: 3 = driving */
+#define SESSION_PHASE (*(int32_t *)0x5fca54) /* FUN_004511d0: 1 = brakes held */
+#define VIEW 0x5fcc13u                       /* FUN_00451110: +0xc viewed car */
+#define CTRL_VALUE 0x76b2d8u                 /* control channel values: float, stride 8 */
+#define CTRL_ANALOG 0x76c798u                /* per channel: 1 = analog (stride 0x1d) */
+#define CURRENT_GEAR (*(int32_t *)0x55d2ec)  /* 0 reverse, 1 neutral, 2.. forward */
+
+/* Scripted controls: GPLSIM_INPUT="t:ch=v,ch=v;t:..." sets channel values from time t (s).
+ * Channels: 4 clutch, 5 throttle, 6 brake, 7 steer left, 8 steer right, 0xb shift down,
+ * 0xc shift up (buttons: 1 = pressed). */
+static void apply_inputs(const char *script, double now)
+{
+    if (!script)
+        return;
+    for (const char *p = script; *p;) {
+        double at = strtod(p, (char **)&p);
+        if (*p != ':')
+            return;
+        p++;
+        while (*p && *p != ';') {
+            long ch = strtol(p, (char **)&p, 0);
+            if (*p != '=')
+                return;
+            float v = strtof(p + 1, (char **)&p);
+            if (at <= now)
+                *(float *)(uintptr_t)(CTRL_VALUE + ch * 8) = v;
+            if (*p == ',')
+                p++;
+        }
+        if (*p == ';')
+            p++;
+    }
+}
 #define UNITS_PER_M 19685.039
 #define BG_TRACKER 0x6bbc40u /* per-car pose trackers, 0x29c each; +0x4c pose, +0xe0 physics pose */
 
@@ -173,6 +206,10 @@ static bool load_track(const char *track)
 static int cmd_drive(const char *track, int car_type, int ticks, const char *setup_file)
 {
     run_static_ctors();
+    /* Program start seeds the papy RNG from a timer (FUN_0040b8f0); a fixed seed keeps runs
+     * reproducible. A zero seed would make every rndUniform() 0 (multiplicative generator) and,
+     * for one, fail the engine at once. */
+    rndSeed(getenv("GPLSIM_SEED") ? atoi(getenv("GPLSIM_SEED")) : 0x2545f491);
     if (!load_track(track)) {
         fprintf(stderr, "track load failed\n");
         return 1;
@@ -257,6 +294,8 @@ static int cmd_drive(const char *track, int car_type, int ticks, const char *set
     FUN_004a1ae0();
     FUN_004a1be0();
     FUN_004a1c10(4004.30f, 9.5f);       /* place at (dlong, dlat) m; builds the multibody model */
+    ((int32_t *)car)[0x119] = 0;        /* rest of FUN_004a15a0: ... and enable the controls */
+    FUN_004a10e0(0);
     printf("car placed, model built\n");
     /* Session start (FUN_0045c190): the player's collision shapes (the tyre/road contacts
      * run through the collision system) and the collision system state. */
@@ -306,12 +345,33 @@ static int cmd_drive(const char *track, int car_type, int ticks, const char *set
     for (int k = 0; k < 45; k++)
         printf("%s%g", k % 9 ? " " : "\n  ", state[k]);
     printf("\n");
+    /* Game state the control code checks (FUN_004a2c90): driving (state 3), session running
+     * (phase 3: past the "brake held" phase 1), view on the player's car. */
+    GAME_STATE = 3;
+    SESSION_PHASE = 3;
+    *(uint32_t *)(VIEW + 0xc) = (uint32_t)(uintptr_t)car;
+    for (int ch = 0; ch < 0x30; ch++) /* analog control channels */
+        *(int32_t *)(CTRL_ANALOG + ch * 0x1d) = 1;
+    const char *script = getenv("GPLSIM_INPUT");
     for (int t = 0; t < ticks; t++) {
+        apply_inputs(script, t / 36.0);
         psys_tick();
         FUN_004a4a20((undefined4)(uintptr_t)FUN_0046b990, (undefined4)(uintptr_t)FUN_0046db90);
-        if (t % 9 == 0)
-            printf("t=%6.3f  pos %9.3f %9.3f %7.3f  vel %8.3f %8.3f %8.3f\n", t / 36.0, state[0],
-                   state[2], state[4], state[1], state[3], state[5]);
+        if (t % 9 == 0) {
+            float speed = sqrtf(state[1] * state[1] + state[3] * state[3] + state[5] * state[5]);
+            printf("t=%6.3f  pos %9.3f %9.3f %7.3f  vel %8.3f %8.3f %8.3f  %6.1f km/h  rpm %5.0f  gear %d"
+                   "  thr %.2f brk %.2f str %+.2f\n",
+                   t / 36.0, state[0], state[2], state[4], state[1], state[3], state[5], speed * 3.6f,
+                   (double)(float)FUN_004a46e0(), CURRENT_GEAR - 1, *(float *)0x78ac28,
+                   *(float *)0x78ae0c, *(float *)0x78ac78);
+            if (getenv("GPLSIM_INPUTS9")) {
+                printf("   in9:");
+                for (int k = 0; k < 9; k++)
+                    printf(" %g", ((float *)0x78abf8)[k]);
+                printf("  eng %g clutch %g  car8c %g c115 %g c119 %g\n", state[34], *(float *)0x78ae10,
+                       *(float *)((uint8_t *)car + 0x8c), ((float *)car)[0x115], ((float *)car)[0x119]);
+            }
+        }
     }
     return 0;
 }
