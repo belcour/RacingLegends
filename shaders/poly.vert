@@ -10,6 +10,7 @@ layout(push_constant) uniform Push {
     vec4 camera_pos;  /* xyz camera, w unused */
     vec4 fog_color;   /* rgb colour, a = enabled */
     vec4 fog_params;  /* x start, y end */
+    vec4 bias;        /* x first vertex, y end vertex, z per-vertex depth scale */
 } pc;
 
 layout(location = 0) out vec2 v_uv;
@@ -20,6 +21,10 @@ layout(location = 3) out float v_dist;
 void main()
 {
     gl_Position = pc.viewproj * vec4(in_pos, 1.0);
+    /* later polygons slightly closer: coplanar ones resolve in submission order */
+    int i = gl_VertexIndex;
+    if (pc.bias.z != 0.0 && i >= int(pc.bias.x) && i < int(pc.bias.y))
+        gl_Position.z *= 1.0 + pc.bias.z * float(i - int(pc.bias.x));
     v_uv = in_uv;
     v_color = in_color;
     v_tex = in_tex;

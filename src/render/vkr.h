@@ -22,8 +22,11 @@ typedef struct VkrFrame {
     float fog_color[3];
     float fog_start, fog_end;
     uint32_t background_count; /* leading vertices drawn without depth (sky, horizon) */
-    uint32_t painter_count;    /* next vertices: painter's order, depth written but not tested
-                                  (track: coplanar decals need the original's draw order) */
+    bool reverse_z;            /* depth 1 = near, 0 = far (use a reversed projection) */
+    float order_bias;          /* per vertex after the background: depth *= 1 + bias * order,
+                                  so coplanar polygons resolve in submission (painter's) order */
+    uint32_t overlay_start;    /* vertices from here on: 2D overlay in NDC (no depth, no fog);
+                                  0 = none */
     const char *capture_path;  /* if set, save this frame as PNG */
 } VkrFrame;
 

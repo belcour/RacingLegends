@@ -83,6 +83,7 @@ typedef struct PushConstants {
     float camera[4];
     float fog_color[4];
     float fog_params[4];
+    float bias[4]; /* x first vertex, y end vertex, z per-vertex depth scale */
 } PushConstants;
 
 #define VK_CHECK(x)                                                              \
@@ -517,7 +518,7 @@ static bool create_pipeline(Vkr *r)
                             VK_DYNAMIC_STATE_DEPTH_COMPARE_OP};
     VkPipelineDynamicStateCreateInfo dy = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = 4, .pDynamicStates = dyn};
+        .dynamicStateCount = sizeof dyn / sizeof *dyn, .pDynamicStates = dyn};
     VkPipelineRenderingCreateInfo rinfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .colorAttachmentCount = 1, .pColorAttachmentFormats = &r->swap_format,
@@ -772,7 +773,7 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = r->depth.view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .clearValue.depthStencil = {1.0f, 0}};
+        .clearValue.depthStencil = {fr->reverse_z ? 0.0f : 1.0f, 0}};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                           .renderArea = {{0, 0}, r->extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &color,
@@ -785,7 +786,8 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
     vkCmdSetScissor(cmd, 0, 1, &sc);
     vkCmdSetDepthTestEnable(cmd, fr->depth_test);
     vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
-    vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
+    VkCompareOp depth_op = fr->reverse_z ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+    vkCmdSetDepthCompareOp(cmd, depth_op);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->layout, 0, 1, &r->dset, 0,
                             NULL);
@@ -802,6 +804,10 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
     pc.fog_params[0] = fr->fog_start;
     pc.fog_params[1] = fr->fog_end;
     pc.fog_params[2] = pc.fog_params[3] = 0;
+    pc.bias[0] = (float)fr->background_count;
+    pc.bias[1] = (float)(fr->overlay_start ? fr->overlay_start : count);
+    pc.bias[2] = fr->order_bias;
+    pc.bias[3] = 0.0f;
     vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof pc, &pc);
     if (count) {
@@ -815,18 +821,21 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
             vkCmdSetDepthTestEnable(cmd, fr->depth_test);
             vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
         }
-        uint32_t pt = fr->painter_count < count - bg ? fr->painter_count : count - bg;
-        if (pt) {
-            vkCmdSetDepthTestEnable(cmd, VK_TRUE);
-            vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
-            vkCmdSetDepthWriteEnable(cmd, VK_TRUE);
-            vkCmdDraw(cmd, pt, 1, bg, 0);
-            vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
-            vkCmdSetDepthTestEnable(cmd, fr->depth_test);
-            vkCmdSetDepthWriteEnable(cmd, fr->depth_test);
+        uint32_t end = fr->overlay_start && fr->overlay_start < count ? fr->overlay_start : count;
+        if (end > bg)
+            vkCmdDraw(cmd, end - bg, 1, bg, 0);
+        if (end < count) { /* 2D overlay: identity transform, no depth, no fog */
+            PushConstants op = pc;
+            memset(op.viewproj, 0, sizeof op.viewproj);
+            op.viewproj[0] = op.viewproj[5] = op.viewproj[10] = op.viewproj[15] = 1.0f;
+            op.fog_color[3] = 0.0f;
+            op.bias[2] = 0.0f;
+            vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof op, &op);
+            vkCmdSetDepthTestEnable(cmd, VK_FALSE);
+            vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
+            vkCmdDraw(cmd, count - end, 1, end, 0);
         }
-        if (count > bg + pt)
-            vkCmdDraw(cmd, count - bg - pt, 1, bg + pt, 0);
     }
     vkCmdEndRendering(cmd);
 

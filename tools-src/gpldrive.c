@@ -5,7 +5,8 @@
  *            [--frames N --capture out.png] [--validation] [--demo (autopilot, for tests)]
  *
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
- *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, Esc = quit.
+ *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, H = help,
+ *       Esc = quit. The key list is shown in the top-left corner.
  *       Free camera: right mouse drag = look, WASD/QE = move.
  * Test variables: GPLSIM_START="dlong,dlat" (metres), GPLDRIVE_CAMERA=0|1|2,
  *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1.
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 #include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
 #include "core/fs.h"
 #include "assets/bitmap.h"
@@ -175,6 +177,114 @@ static bool sim_read(Sim *s, SimLinkState *out)
     return false;
 }
 
+/* ---- help box ---------------------------------------------------------------------------- */
+
+static const char HELP_TEXT[] =
+    "Up         throttle\n"
+    "Down       brake\n"
+    "Left/Right steer\n"
+    "A / Z      shift up / down\n"
+    "Space      clutch\n"
+    "C          camera: chase / cockpit / free\n"
+    "           (free: right drag + WASD/QE)\n"
+    "F          fog\n"
+    "P          screenshot\n"
+    "H          hide this help\n"
+    "Esc        quit";
+
+typedef struct Help {
+    uint32_t tex;
+    int w, h;
+} Help;
+
+/* A monospace system font (fontconfig's choice, then common paths). */
+static TTF_Font *open_font(float size)
+{
+    char path[1024] = "";
+    FILE *p = popen("fc-match -f '%{file}' monospace 2>/dev/null", "r");
+    if (p) {
+        if (!fgets(path, sizeof path, p))
+            path[0] = 0;
+        pclose(p);
+    }
+    const char *fallback[] = {path, "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                              "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                              "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"};
+    for (size_t i = 0; i < sizeof fallback / sizeof *fallback; i++) {
+        if (!fallback[i][0])
+            continue;
+        TTF_Font *f = TTF_OpenFont(fallback[i], size);
+        if (f)
+            return f;
+    }
+    return NULL;
+}
+
+static Help help_create(Vkr *vkr)
+{
+    Help h = {0};
+    if (!TTF_Init())
+        return h;
+    TTF_Font *font = open_font(17.0f);
+    if (!font) {
+        fprintf(stderr, "warning: no font for the help box\n");
+        return h;
+    }
+    SDL_Color white = {255, 255, 255, 255};
+    SDL_Surface *s = TTF_RenderText_Blended_Wrapped(font, HELP_TEXT, 0, white, 0);
+    TTF_CloseFont(font);
+    if (!s)
+        return h;
+    SDL_Surface *rgba = SDL_ConvertSurface(s, SDL_PIXELFORMAT_ABGR8888); /* bytes R G B A */
+    SDL_DestroySurface(s);
+    if (!rgba)
+        return h;
+    uint8_t *px = malloc((size_t)rgba->w * rgba->h * 4);
+    for (int y = 0; y < rgba->h; y++)
+        memcpy(px + (size_t)y * rgba->w * 4, (uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
+    const uint8_t *levels[1] = {px};
+    h.tex = vkr_texture_create(vkr, (uint32_t)rgba->w, (uint32_t)rgba->h, 1, levels);
+    h.w = rgba->w;
+    h.h = rgba->h;
+    free(px);
+    SDL_DestroySurface(rgba);
+    return h;
+}
+
+/* Screen rectangle (pixels) as two triangles in normalised device coordinates. */
+static void overlay_rect(DrawList *dl, int sw, int sh, float x0, float y0, float x1, float y1,
+                         uint32_t color, uint32_t tex)
+{
+    if (dl->count + 6 > dl->cap) {
+        dl->cap = dl->cap ? dl->cap * 2 : 4096;
+        while (dl->cap < dl->count + 6)
+            dl->cap *= 2;
+        dl->v = realloc(dl->v, sizeof *dl->v * dl->cap);
+    }
+    float X0 = x0 / sw * 2 - 1, X1 = x1 / sw * 2 - 1, Y0 = y0 / sh * 2 - 1, Y1 = y1 / sh * 2 - 1;
+    const float c[6][4] = {{X0, Y0, 0, 0}, {X1, Y0, 1, 0}, {X1, Y1, 1, 1},
+                           {X0, Y0, 0, 0}, {X1, Y1, 1, 1}, {X0, Y1, 0, 1}};
+    for (int i = 0; i < 6; i++) {
+        DrawVertex *v = &dl->v[dl->count++];
+        v->pos[0] = c[i][0];
+        v->pos[1] = c[i][1];
+        v->pos[2] = 0.5f;
+        v->uv[0] = c[i][2];
+        v->uv[1] = c[i][3];
+        v->color = color;
+        v->tex = tex;
+    }
+}
+
+static void help_draw(const Help *h, DrawList *dl, int sw, int sh)
+{
+    if (!h->tex)
+        return;
+    const float m = 16, pad = 12;
+    overlay_rect(dl, sw, sh, m, m, m + h->w + 2 * pad, m + h->h + 2 * pad, 0xb4141414u, 0);
+    overlay_rect(dl, sw, sh, m + pad, m + pad, m + pad + h->w, m + pad + h->h, 0xffffffffu, h->tex);
+}
+
 /* ---- pose helpers ---------------------------------------------------------------------- */
 
 static Xform pose_xform(const SimLinkState *s)
@@ -323,7 +433,8 @@ int main(int argc, char **argv)
     Uint64 cur_time = last, fps_t0 = last;
     int camera = getenv("GPLDRIVE_CAMERA") ? atoi(getenv("GPLDRIVE_CAMERA")) : 0;
     int fps = 0, frame_no = 0; /* camera: 0 chase, 1 cockpit, 2 free */
-    bool running = true, fog = true, shot = false, mouselook = false;
+    bool running = true, fog = true, shot = false, mouselook = false, show_help = true;
+    Help help = help_create(app.vkr);
     float steer = 0.0f, throttle = 0.0f, brake = 0.0f, clutch = 0.0f;
     Vec3 chase_eye = v3(cur.pos[0], cur.pos[1], cur.pos[2] + 3.0f);
     Vec3 free_cam = chase_eye;
@@ -346,6 +457,7 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_C && !e.key.repeat) camera = (camera + 1) % 3;
                 if (e.key.key == SDLK_F) fog = !fog;
                 if (e.key.key == SDLK_P) shot = true;
+                if (e.key.key == SDLK_H) show_help = !show_help;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (e.button.button == SDL_BUTTON_RIGHT) {
@@ -469,21 +581,28 @@ int main(int argc, char **argv)
             tv.look_angle = atan2f(look.y, look.x) - atan2f(cur.cam_track_dir[1], cur.cam_track_dir[0]);
         }
         track_draw(&ctx, &dl, trackobj, &tv);
-        uint32_t track_count = dl.count - background_count;
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, "shadow"));
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
 
         int w, h;
         SDL_GetWindowSizeInPixels(win, &w, &h);
         VkrFrame fr = {0};
-        Mat4 proj = m4_perspective((camera == 1 ? 70.0f : 60.0f) * (float)M_PI / 180.0f,
-                                   (float)w / (float)(h ? h : 1), 0.1f, 120000.0f);
+        Mat4 proj = m4_perspective_reverse_z((camera == 1 ? 70.0f : 60.0f) * (float)M_PI / 180.0f,
+                                             (float)w / (float)(h ? h : 1), 0.1f);
         fr.viewproj = m4_mul(proj, m4_look_at(eye, target, v3(0, 0, 1)));
         fr.camera = eye;
         fr.clear[0] = 0.55f; fr.clear[1] = 0.70f; fr.clear[2] = 0.90f;
+        /* Depth test for occlusion (the original draws without one), with each polygon a
+         * hair closer than the ones before it so coplanar decals keep the painter's order. */
         fr.depth_test = true;
+        fr.reverse_z = true;
+        fr.order_bias = 1e-7f;
         fr.background_count = background_count;
-        fr.painter_count = track_count;
+        fr.overlay_start = dl.count;
+        if (show_help)
+            help_draw(&help, &dl, w, h);
+        if (fr.overlay_start == dl.count)
+            fr.overlay_start = 0;
         fr.fog = fog;
         fr.fog_color[0] = 0.75f; fr.fog_color[1] = 0.80f; fr.fog_color[2] = 0.85f;
         fr.fog_start = 300.0f;

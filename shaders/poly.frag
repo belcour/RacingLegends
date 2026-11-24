@@ -8,6 +8,7 @@ layout(push_constant) uniform Push {
     vec4 camera_pos;
     vec4 fog_color;
     vec4 fog_params;
+    vec4 bias;
 } pc;
 
 layout(location = 0) in vec2 v_uv;

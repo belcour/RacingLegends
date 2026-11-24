@@ -91,6 +91,19 @@ static inline Mat4 m4_perspective(float fovy, float aspect, float zn, float zf)
     return o;
 }
 
+/* Reversed-Z perspective with an infinite far plane: depth = zn / distance (1 at the near
+ * plane, 0 at infinity); use with a depth clear of 0 and a GREATER test. */
+static inline Mat4 m4_perspective_reverse_z(float fovy, float aspect, float zn)
+{
+    float f = 1.0f / tanf(fovy * 0.5f);
+    Mat4 o = {{0}};
+    o.m[0] = f / aspect;
+    o.m[5] = -f;
+    o.m[11] = -1.0f;
+    o.m[14] = zn;
+    return o;
+}
+
 /* Right-handed look-at view matrix. */
 static inline Mat4 m4_look_at(Vec3 eye, Vec3 at, Vec3 up)
 {
