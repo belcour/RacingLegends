@@ -76,6 +76,25 @@ deferred:
 5. **Composite** to the swapchain (no tone curve yet: the original art is authored for
    non-linear output), then the 2D overlay.
 
+**Procedural sky** (`shaders/sky.glsl`, `sky.comp`; `VkrFrame.procedural_sky`, on by
+default in gpldrive/gplview, `K` toggles back to the track's `sky.3do`/`horiz.3do`). The
+original sky is a flat-coloured dome plus an octagonal ring at 10 km carrying photographed
+cloud panoramas (`page03*.mip`), a cap at 2 km (`skyindex.mip`) and a ground plane at
+−200 m. It is replaced by:
+* a single-scattering Earth atmosphere (Rayleigh, Mie, ozone; Hillaire 2020 constants)
+  integrated each frame into a 192×108 sky-view LUT (square-root elevation mapping around
+  the horizon, azimuth relative to the sun), with a planet ground of configurable albedo
+  below the horizon and a crude isotropic multiple-scattering term;
+* the sun disc (limb darkened, coloured by the transmittance from the camera);
+* one procedural cloud layer (fBm, 1.8 km up, drifting with `VkrFrame.time`, coverage
+  `cloud_cover`), lit by the sun transmittance and the zenith radiance;
+* exposure + a soft shoulder + sRGB encoding to display values, because the rest of the frame
+  is still display-referred. Moves to the composite pass once lighting is linear.
+Fog takes the sky's horizon colour along the view azimuth, so distant scenery fades into
+the sky behind it (deferred and forward passes). Sun direction: `VkrFrame.sun_dir`
+(gpldrive `GPLDRIVE_SUN="az,el"`, gplview `--sun AZ EL`). Next: aerial perspective in place
+of the linear fog, sky ambient for the PBR lighting.
+
 **Changing the G-buffer:** the targets are listed once in `shaders/gbuffer_layout.h`
 (X-macro used by both `vkr.c` and the GLSL). The packing lives only in
 `shaders/gbuffer.glsl` (`gbuffer_store` / `gbuffer_load`), so edit the list, those two

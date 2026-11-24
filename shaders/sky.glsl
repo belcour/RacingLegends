@@ -1,0 +1,243 @@
+/* Procedural sky: single-scattering Earth atmosphere (Rayleigh, Mie, ozone), after Hillaire,
+ * "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (EGSR 2020).
+ * sky.comp fills a sky-view LUT (radiance per view direction, relative to the sun azimuth)
+ * once per frame; shading passes read it with sky_radiance() and add the sun disc, clouds
+ * and display encoding. Units: km, radiance for a sun of illuminance 1 (scaled by exposure). */
+
+const float SKY_PI = 3.14159265;
+const float R_GROUND = 6360.0;
+const float R_TOP = 6460.0;
+const vec3 RAYLEIGH_SCATTER = vec3(5.802, 13.558, 33.1) * 1e-3; /* per km */
+const float RAYLEIGH_H = 8.0;
+const float MIE_SCATTER = 3.996e-3;
+const float MIE_EXTINCT = 4.40e-3;
+const float MIE_H = 1.2;
+const float MIE_G = 0.8;
+const vec3 OZONE_ABSORB = vec3(0.650, 1.881, 0.085) * 1e-3;
+const float SUN_ANGULAR_RADIUS = 0.004654; /* 0.2667 degrees */
+
+layout(set = 1, binding = 8) uniform sampler2D sky_lut;
+#ifndef SKY_STATE_WRITE
+#define SKY_STATE_ACCESS readonly
+#else
+#define SKY_STATE_ACCESS
+#endif
+layout(set = 1, binding = 9, std430) SKY_STATE_ACCESS buffer SkyState {
+    vec4 sun_transmittance; /* sun colour seen from the camera (rgb) */
+    vec4 zenith;            /* sky radiance straight up, for ambient light */
+} sky_state;
+
+bool sky_enabled() { return frame.sky.x > 0.5; }
+
+/* camera position in the planet frame (z up from the planet centre), km */
+float sky_altitude() { return clamp(frame.camera.z * 1e-3, 0.002, 50.0); }
+
+vec3 sky_sun_dir() { return frame.sun_dir.xyz; }
+
+/* distance to the sphere of radius r along a ray from height |p| (p.z, origin at centre),
+ * -1 if missed; `far` picks the far intersection */
+float ray_sphere(vec3 p, vec3 d, float r, bool far)
+{
+    float b = dot(p, d), c = dot(p, p) - r * r, disc = b * b - c;
+    if (disc < 0.0)
+        return -1.0;
+    float s = sqrt(disc), t0 = -b - s, t1 = -b + s;
+    if (far)
+        return t1;
+    return t0 >= 0.0 ? t0 : (t1 >= 0.0 ? t1 : -1.0);
+}
+
+/* extinction coefficient (rgb) and scattering parts at height h above the ground */
+void medium(float h, out vec3 extinct, out vec3 ray_scat, out float mie_scat)
+{
+    float dr = exp(-h / RAYLEIGH_H), dm = exp(-h / MIE_H);
+    float oz = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+    ray_scat = RAYLEIGH_SCATTER * dr;
+    mie_scat = MIE_SCATTER * dm;
+    extinct = ray_scat + MIE_EXTINCT * dm + OZONE_ABSORB * oz;
+}
+
+vec3 transmittance_to_sun(vec3 p, vec3 sun)
+{
+    if (ray_sphere(p, sun, R_GROUND, false) > 0.0)
+        return vec3(0.0); /* behind the planet */
+    float t_max = ray_sphere(p, sun, R_TOP, true);
+    const int N = 10;
+    vec3 od = vec3(0.0);
+    float dt = t_max / float(N);
+    for (int i = 0; i < N; i++) {
+        vec3 q = p + sun * (float(i) + 0.5) * dt;
+        vec3 e, rs;
+        float ms;
+        medium(length(q) - R_GROUND, e, rs, ms);
+        od += e * dt;
+    }
+    return exp(-od);
+}
+
+float phase_rayleigh(float c) { return 3.0 / (16.0 * SKY_PI) * (1.0 + c * c); }
+
+float phase_mie(float c)
+{
+    /* Cornette-Shanks */
+    float g2 = MIE_G * MIE_G;
+    return 3.0 / (8.0 * SKY_PI) * (1.0 - g2) * (1.0 + c * c) /
+           ((2.0 + g2) * pow(1.0 + g2 - 2.0 * MIE_G * c, 1.5));
+}
+
+/* Radiance along a view ray (planet frame), with the ground (albedo `ground`) where it hits. */
+vec3 integrate_sky(vec3 p, vec3 d, vec3 sun, vec3 ground)
+{
+    float t_ground = ray_sphere(p, d, R_GROUND, false);
+    float t_max = t_ground > 0.0 ? t_ground : ray_sphere(p, d, R_TOP, true);
+    float c = dot(d, sun);
+    float pr = phase_rayleigh(c), pm = phase_mie(c);
+    const int N = 40;
+    vec3 L = vec3(0.0), T = vec3(1.0);
+    float t_prev = 0.0;
+    for (int i = 0; i < N; i++) {
+        float f = (float(i) + 0.5) / float(N);
+        float t = t_max * f * f; /* denser samples near the camera */
+        float dt = t - t_prev;
+        t_prev = t;
+        vec3 q = p + d * t;
+        vec3 e, rs;
+        float ms;
+        medium(length(q) - R_GROUND, e, rs, ms);
+        vec3 ts = transmittance_to_sun(q, sun);
+        /* scattered light, plus a crude isotropic multiple-scattering term */
+        vec3 S = (rs * pr + ms * pm) * ts + (rs + ms) * 0.08 * max(sun.z, 0.0);
+        vec3 step_t = exp(-e * dt);
+        L += T * S * (1.0 - step_t) / max(e, vec3(1e-7)); /* energy-conserving step */
+        T *= step_t;
+    }
+    if (t_ground > 0.0) {
+        vec3 q = p + d * t_ground, n = normalize(q);
+        vec3 ts = transmittance_to_sun(q, sun);
+        L += T * ground / SKY_PI * (ts * max(dot(n, sun), 0.0) + 0.15 * max(sun.z, 0.0));
+    }
+    return L;
+}
+
+/* Sky-view LUT: u = angle from the sun's azimuth / pi, v = elevation with a square-root
+ * mapping that concentrates texels around the horizon (Hillaire 2020, 5.3). */
+vec2 sky_lut_uv(vec3 d)
+{
+    vec3 s = sky_sun_dir();
+    float h = sky_altitude();
+    float horizon = -acos(clamp(R_GROUND / (R_GROUND + h), 0.0, 1.0)); /* elevation, < 0 */
+    float elev = asin(clamp(d.z, -1.0, 1.0));
+    float v;
+    if (elev >= horizon)
+        v = 0.5 + 0.5 * sqrt((elev - horizon) / (0.5 * SKY_PI - horizon));
+    else
+        v = 0.5 - 0.5 * sqrt((horizon - elev) / (horizon + 0.5 * SKY_PI));
+    vec2 a = normalize(d.xy + vec2(1e-6, 0.0)), b = normalize(s.xy + vec2(1e-6, 0.0));
+    float u = acos(clamp(dot(a, b), -1.0, 1.0)) / SKY_PI;
+    return vec2(u, v);
+}
+
+vec3 sky_lut_dir(vec2 uv, out vec3 sun_local)
+{
+    vec3 s = sky_sun_dir();
+    float h = sky_altitude();
+    float horizon = -acos(clamp(R_GROUND / (R_GROUND + h), 0.0, 1.0));
+    float elev;
+    if (uv.y >= 0.5) {
+        float k = (uv.y - 0.5) * 2.0;
+        elev = horizon + k * k * (0.5 * SKY_PI - horizon);
+    } else {
+        float k = (0.5 - uv.y) * 2.0;
+        elev = horizon - k * k * (horizon + 0.5 * SKY_PI);
+    }
+    float az = uv.x * SKY_PI;
+    float se = s.z;
+    sun_local = vec3(sqrt(max(1.0 - se * se, 0.0)), 0.0, se);
+    return vec3(cos(elev) * cos(az), cos(elev) * sin(az), sin(elev));
+}
+
+vec3 sky_radiance(vec3 d) { return textureLod(sky_lut, sky_lut_uv(d), 0.0).rgb; }
+
+/* ---- clouds: one procedural layer -------------------------------------------------------- */
+
+float hash12(vec2 p)
+{
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float value_noise(vec2 p)
+{
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12(i), hash12(i + vec2(1, 0)), u.x),
+               mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), u.x), u.y);
+}
+
+float fbm(vec2 p)
+{
+    float s = 0.0, a = 0.5;
+    mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+    for (int i = 0; i < 6; i++) {
+        s += a * value_noise(p);
+        p = rot * p * 2.03 + 17.1;
+        a *= 0.5;
+    }
+    return s;
+}
+
+const float CLOUD_BASE = 1800.0; /* m above the camera's ground */
+
+/* Clouds over the sky radiance `bg` along world direction d. */
+vec3 sky_clouds(vec3 d, vec3 bg)
+{
+    float cover = frame.sky.z;
+    if (cover <= 0.0 || d.z <= 0.005)
+        return bg;
+    float t = (CLOUD_BASE - max(frame.camera.z, 0.0)) / d.z;
+    vec2 p = (frame.camera.xy + d.xy * t) * (1.0 / 2500.0) + vec2(frame.sky.w * 0.004, frame.sky.w * 0.0015);
+    float n = fbm(p);
+    float density = smoothstep(1.0 - cover, 1.0 - cover + 0.35, n);
+    if (density <= 0.0)
+        return bg;
+    float thick = smoothstep(1.0 - cover, 1.0, fbm(p + vec2(0.07, 0.05)));
+    vec3 sun = sky_state.sun_transmittance.rgb;
+    float c = dot(d, sky_sun_dir());
+    float silver = 0.35 + 2.5 * phase_mie(c) * 0.25;
+    vec3 lit = sun * (0.09 * (1.0 - 0.6 * thick) * silver + 0.02) + sky_state.zenith.rgb * 1.6;
+    float fade = exp(-t * 1.2e-5); /* thinner towards the horizon (aerial perspective) */
+    return mix(bg, lit, density * fade * 0.95);
+}
+
+/* ---- display ---------------------------------------------------------------------------- */
+
+vec3 sky_to_display(vec3 L)
+{
+    vec3 x = L * frame.sky.y;          /* exposure */
+    x = 1.0 - exp(-x);                 /* soft shoulder */
+    vec3 lo = x * 12.92, hi = 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), x)); /* sRGB encode: the frame is display-referred */
+}
+
+/* Full sky (display values) along world direction d, with the sun disc. */
+vec3 sky_color(vec3 d)
+{
+    vec3 L = sky_radiance(d);
+    float c = dot(d, sky_sun_dir());
+    float r = cos(SUN_ANGULAR_RADIUS);
+    if (c > r) {
+        float k = clamp((c - r) / (1.0 - r), 0.0, 1.0);
+        float limb = 0.4 + 0.6 * sqrt(k);
+        L += sky_state.sun_transmittance.rgb * limb / (SKY_PI * SUN_ANGULAR_RADIUS * SUN_ANGULAR_RADIUS);
+    }
+    L = sky_clouds(d, L);
+    return sky_to_display(L);
+}
+
+/* Fog colour that blends into the sky: the horizon in the direction of d. */
+vec3 sky_fog_color(vec3 d)
+{
+    vec2 h = normalize(d.xy + vec2(1e-6, 0.0));
+    return sky_to_display(sky_radiance(normalize(vec3(h, 0.02))));
+}

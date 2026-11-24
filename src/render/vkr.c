@@ -34,6 +34,9 @@ SPV(deferred_comp_spv, deferred.comp)
 SPV(fullscreen_vert_spv, fullscreen.vert)
 #include "fullscreen.vert.inc"
 ;
+SPV(sky_comp_spv, sky.comp)
+#include "sky.comp.inc"
+;
 SPV(composite_frag_spv, composite.frag)
 #include "composite.frag.inc"
 ;
@@ -59,12 +62,17 @@ enum {
     B_DEPTH = 4,
     B_SCENE = 5,
     B_SCENE_TEX = 6,
-    B_GBUFFER = 7,
+    B_SKY = 7,       /* sky-view LUT, written by sky.comp */
+    B_SKY_TEX = 8,   /* same, sampled */
+    B_SKY_STATE = 9, /* sun transmittance, zenith radiance (written by sky.comp) */
+    B_GBUFFER = 10,
     B_COUNT = B_GBUFFER + GBUFFER_COUNT
 };
 
 #define VIS_FORMAT VK_FORMAT_R32_UINT
 #define SCENE_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+#define SKY_LUT_W 192
+#define SKY_LUT_H 108
 
 /* texture flags (shaders/common.glsl) */
 #define TEX_CUTOUT 1u
@@ -96,6 +104,8 @@ typedef struct FrameUBO {
     float ambient[4];
     uint32_t options[4];
     float bias[4];
+    float sky[4];
+    float ground_albedo[4];
 } FrameUBO;
 
 typedef struct Frame {
@@ -135,6 +145,9 @@ struct Vkr {
     Texture vis;
     Texture scene;
     Texture gbuffer[GBUFFER_COUNT];
+    Texture sky_lut;   /* fixed size, shared by the frames (ordered by barriers) */
+    Buffer sky_state;
+    bool sky_lut_ready;
 
     VkDescriptorSetLayout dsl;     /* set 0: bindless textures */
     VkDescriptorPool dpool;
@@ -143,9 +156,10 @@ struct Vkr {
     VkDescriptorPool frame_pool;
     VkPipelineLayout layout;
     VkPipeline vis_pipeline, forward_pipeline, overlay_pipeline, composite_pipeline;
-    VkPipeline resolve_pipeline, deferred_pipeline;
+    VkPipeline resolve_pipeline, deferred_pipeline, sky_pipeline;
     VkSampler sampler;
     VkSampler point_sampler;
+    VkSampler clamp_sampler;
     Buffer texflags;
 
     Texture textures[MAX_TEXTURES];
@@ -558,11 +572,11 @@ static bool create_layouts(Vkr *r)
     VkDescriptorSetLayoutBinding fb[B_COUNT];
     for (int i = 0; i < B_COUNT; i++) {
         VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        if (i == B_VERTICES || i == B_TEXFLAGS)
+        if (i == B_VERTICES || i == B_TEXFLAGS || i == B_SKY_STATE)
             t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (i == B_FRAME)
             t = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        else if (i == B_DEPTH || i == B_SCENE_TEX)
+        else if (i == B_DEPTH || i == B_SCENE_TEX || i == B_SKY_TEX)
             t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         fb[i] = (VkDescriptorSetLayoutBinding){.binding = (uint32_t)i, .descriptorType = t,
                                                .descriptorCount = 1, .stageFlags = all};
@@ -571,10 +585,10 @@ static bool create_layouts(Vkr *r)
                                            .bindingCount = B_COUNT, .pBindings = fb};
     VK_CHECK(vkCreateDescriptorSetLayout(r->dev, &fli, NULL, &r->frame_dsl));
     VkDescriptorPoolSize fps[4] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * FRAMES_IN_FLIGHT},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * FRAMES_IN_FLIGHT},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES_IN_FLIGHT},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * FRAMES_IN_FLIGHT},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (2 + GBUFFER_COUNT) * FRAMES_IN_FLIGHT}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * FRAMES_IN_FLIGHT},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (3 + GBUFFER_COUNT) * FRAMES_IN_FLIGHT}};
     VkDescriptorPoolCreateInfo fpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                       .maxSets = FRAMES_IN_FLIGHT, .poolSizeCount = 4,
                                       .pPoolSizes = fps};
@@ -596,6 +610,9 @@ static bool create_layouts(Vkr *r)
                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     VK_CHECK(vkCreateSampler(r->dev, &pi, NULL, &r->point_sampler));
+    VkSamplerCreateInfo ci = pi;
+    ci.magFilter = ci.minFilter = VK_FILTER_LINEAR;
+    VK_CHECK(vkCreateSampler(r->dev, &ci, NULL, &r->clamp_sampler));
 
     VkDescriptorSetLayout sets[2] = {r->dsl, r->frame_dsl};
     VkPushConstantRange pcr = {all, 0, sizeof(PushConstants)};
@@ -731,7 +748,8 @@ static bool create_pipelines(Vkr *r)
            graphics_pipeline(r, &ovl, &r->overlay_pipeline) &&
            graphics_pipeline(r, &comp, &r->composite_pipeline) &&
            compute_pipeline(r, resolve_comp_spv, sizeof resolve_comp_spv, &r->resolve_pipeline) &&
-           compute_pipeline(r, deferred_comp_spv, sizeof deferred_comp_spv, &r->deferred_pipeline);
+           compute_pipeline(r, deferred_comp_spv, sizeof deferred_comp_spv, &r->deferred_pipeline) &&
+           compute_pipeline(r, sky_comp_spv, sizeof sky_comp_spv, &r->sky_pipeline);
 }
 
 /* Point the frame's descriptor set at its buffers and the current render targets. */
@@ -740,6 +758,7 @@ static void write_frame_set(Vkr *r, Frame *f)
     VkDescriptorBufferInfo bufs[3] = {{f->vbuf.buf, 0, VK_WHOLE_SIZE},
                                       {r->texflags.buf, 0, VK_WHOLE_SIZE},
                                       {f->ubo.buf, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo sky_buf = {r->sky_state.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorImageInfo imgs[B_COUNT];
     VkWriteDescriptorSet w[B_COUNT];
     int n = 0;
@@ -750,6 +769,9 @@ static void write_frame_set(Vkr *r, Frame *f)
             wr.descriptorType = i == B_FRAME ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                                              : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             wr.pBufferInfo = &bufs[i];
+        } else if (i == B_SKY_STATE) {
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr.pBufferInfo = &sky_buf;
         } else {
             VkDescriptorImageInfo *ii = &imgs[i];
             *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
@@ -763,6 +785,13 @@ static void write_frame_set(Vkr *r, Frame *f)
                 wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             } else if (i == B_SCENE)
                 ii->imageView = r->scene.view;
+            else if (i == B_SKY)
+                ii->imageView = r->sky_lut.view;
+            else if (i == B_SKY_TEX) {
+                ii->imageView = r->sky_lut.view;
+                ii->sampler = r->clamp_sampler;
+                wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            }
             else if (i == B_SCENE_TEX) {
                 ii->imageView = r->scene.view;
                 ii->sampler = r->point_sampler;
@@ -913,9 +942,14 @@ static bool init(Vkr *r, bool validation)
     if (!pick_device(r) || !create_device(r) || !create_layouts(r) ||
         !buffer_create(r, &r->texflags, MAX_TEXTURES * sizeof(uint32_t),
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !buffer_create(r, &r->sky_state, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !image_create(r, &r->sky_lut, SKY_LUT_W, SKY_LUT_H, 1, SCENE_FORMAT,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT) ||
         !create_swapchain(r) || !create_pipelines(r) || !create_frames(r))
         return false;
     memset(r->texflags.mapped, 0, MAX_TEXTURES * sizeof(uint32_t));
+    memset(r->sky_state.mapped, 0, 256);
     static const uint8_t white[4] = {255, 255, 255, 255};
     const uint8_t *lv[1] = {white};
     return vkr_texture_create(r, 1, 1, 1, lv) == 0 && r->ntextures == 1; /* white = id 0 */
@@ -950,11 +984,14 @@ void vkr_destroy(Vkr *r)
         for (uint32_t i = 0; i < r->ntextures; i++)
             image_destroy(r, &r->textures[i]);
         buffer_destroy(r, &r->texflags);
+        buffer_destroy(r, &r->sky_state);
+        image_destroy(r, &r->sky_lut);
         destroy_swapchain(r);
         if (r->swapchain)
             vkDestroySwapchainKHR(r->dev, r->swapchain, NULL);
         VkPipeline pipes[] = {r->vis_pipeline, r->forward_pipeline, r->overlay_pipeline,
-                              r->composite_pipeline, r->resolve_pipeline, r->deferred_pipeline};
+                              r->composite_pipeline, r->resolve_pipeline, r->deferred_pipeline,
+                              r->sky_pipeline};
         for (size_t i = 0; i < sizeof pipes / sizeof *pipes; i++)
             if (pipes[i])
                 vkDestroyPipeline(r->dev, pipes[i], NULL);
@@ -964,6 +1001,8 @@ void vkr_destroy(Vkr *r)
             vkDestroySampler(r->dev, r->sampler, NULL);
         if (r->point_sampler)
             vkDestroySampler(r->dev, r->point_sampler, NULL);
+        if (r->clamp_sampler)
+            vkDestroySampler(r->dev, r->clamp_sampler, NULL);
         if (r->dpool)
             vkDestroyDescriptorPool(r->dev, r->dpool, NULL);
         if (r->frame_pool)
@@ -1056,6 +1095,15 @@ static void fill_ubo(Vkr *r, const VkrFrame *fr, uint32_t count, FrameUBO *u)
     u->bias[0] = (float)fr->background_count;
     u->bias[1] = (float)(fr->overlay_start ? fr->overlay_start : count);
     u->bias[2] = fr->order_bias;
+    u->sky[0] = fr->procedural_sky ? 1.0f : 0.0f;
+    u->sky[1] = fr->sky_exposure > 0.0f ? fr->sky_exposure : 30.0f;
+    u->sky[2] = fr->cloud_cover;
+    u->sky[3] = fr->time;
+    bool ground_default = fr->ground_albedo[0] == 0.0f && fr->ground_albedo[1] == 0.0f &&
+                          fr->ground_albedo[2] == 0.0f;
+    static const float grass[3] = {0.06f, 0.10f, 0.04f};
+    for (int i = 0; i < 3; i++)
+        u->ground_albedo[i] = ground_default ? grass[i] : fr->ground_albedo[i];
 }
 
 static void image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
@@ -1133,6 +1181,24 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
     VkDeviceSize zero = 0;
     if (count)
         vkCmdBindVertexBuffers(cmd, 0, 1, &f->vbuf.buf, &zero);
+
+    /* 0. sky-view LUT (procedural sky), used by the shading and forward passes */
+    image_barrier(cmd, r->sky_lut.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                  r->sky_lut_ready ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_GENERAL);
+    r->sky_lut_ready = true;
+    if (fr->procedural_sky) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->sky_pipeline);
+        vkCmdDispatch(cmd, (SKY_LUT_W + 7) / 8, (SKY_LUT_H + 7) / 8, 1);
+        VkMemoryBarrier2 smb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
+        VkDependencyInfo sdi = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                .memoryBarrierCount = 1, .pMemoryBarriers = &smb};
+        vkCmdPipelineBarrier2(cmd, &sdi);
+    }
 
     /* 1. visibility buffer: triangle ids + depth */
     image_barrier(cmd, r->vis.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,

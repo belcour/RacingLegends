@@ -36,8 +36,8 @@ set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_INCS)
 set(SHADER_HEADERS ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/gbuffer.glsl
-    ${CMAKE_SOURCE_DIR}/shaders/gbuffer_layout.h)
-foreach(sh geom.vert vis.frag forward.frag resolve.comp deferred.comp fullscreen.vert composite.frag)
+    ${CMAKE_SOURCE_DIR}/shaders/gbuffer_layout.h ${CMAKE_SOURCE_DIR}/shaders/sky.glsl)
+foreach(sh geom.vert vis.frag forward.frag resolve.comp deferred.comp sky.comp fullscreen.vert composite.frag)
   add_custom_command(
     OUTPUT ${SHADER_OUT}/${sh}.inc
     COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c -I ${CMAKE_SOURCE_DIR}/shaders

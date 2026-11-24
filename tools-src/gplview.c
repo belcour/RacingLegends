@@ -3,11 +3,12 @@
  *   gplview [--root DIR] --track daytona
  *   gplview [--root DIR] --car lotus [--carset cars67]
  *   options: --pos X Y Z  --look YAW PITCH (degrees)  --frames N  --capture out.png
- *            --validation  --depth
+ *            --validation  --depth  --classic-sky (the track's sky/horizon objects)
+ *            --sun AZIMUTH ELEVATION (degrees)  --clouds COVER (0..1)
  *
  * Controls: right mouse drag = look, WASD = move, Q/E = down/up, Shift = fast,
  *           Z = toggle depth buffer, F = fog, L = LOD on/off, C = car/cockpit model,
- *           P = screenshot, Esc = quit.
+ *           K = procedural / classic sky, P = screenshot, Esc = quit.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,8 @@ int main(int argc, char **argv)
 {
     const char *root = ".", *track = NULL, *car = NULL, *carset = "cars67", *capture = NULL;
     bool validation = false, depth = false, have_pos = false, have_look = false;
+    bool classic_sky = false;
+    float sun_az = 140.0f, sun_el = 55.0f, clouds = 0.45f;
     float pos[3] = {0}, look[2] = {0};
     int frames = 0;
     for (int i = 1; i < argc; i++) {
@@ -125,6 +128,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--validation")) validation = true;
         else if (!strcmp(argv[i], "--depth")) depth = true;
+        else if (!strcmp(argv[i], "--classic-sky")) classic_sky = true;
+        else if (!strcmp(argv[i], "--clouds") && i + 1 < argc) clouds = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--sun") && i + 2 < argc) {
+            sun_az = (float)atof(argv[++i]);
+            sun_el = (float)atof(argv[++i]);
+        }
         else if (!strcmp(argv[i], "--pos") && i + 3 < argc) {
             for (int k = 0; k < 3; k++) pos[k] = (float)atof(argv[++i]);
             have_pos = true;
@@ -134,7 +143,8 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "usage: gplview [--root DIR] --track NAME | --car NAME [--carset S]\n"
                             "       [--pos X Y Z] [--look YAW PITCH] [--frames N] [--capture F]\n"
-                            "       [--depth] [--validation]\n");
+                            "       [--depth] [--classic-sky] [--sun AZ EL] [--clouds C]\n"
+                            "       [--validation]\n");
             return 2;
         }
     }
@@ -236,6 +246,7 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_L) lod = !lod;
                 if (e.key.key == SDLK_P) shot = true;
                 if (e.key.key == SDLK_C) cockpit = !cockpit;
+                if (e.key.key == SDLK_K) classic_sky = !classic_sky;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (e.button.button == SDL_BUTTON_RIGHT) {
@@ -281,7 +292,7 @@ int main(int argc, char **argv)
         ctx.camera = cam;
         ctx.lod_scale = lod ? 1.0f : 0.0f;
         drawlist_reset(&dl);
-        if (sky || horiz) {
+        if ((sky || horiz) && classic_sky) {
             /* Background objects follow the camera, drawn first (0 = painter's back). */
             Xform bgx = xf_identity();
             bgx.t = cam;
@@ -313,6 +324,11 @@ int main(int argc, char **argv)
         fr.depth_test = depth;
         fr.background_count = background_count;
         fr.fog = fog;
+        fr.procedural_sky = track && !classic_sky;
+        fr.cloud_cover = clouds;
+        float az = sun_az * (float)M_PI / 180.0f, el = sun_el * (float)M_PI / 180.0f;
+        fr.sun_dir = v3(cosf(az) * cosf(el), sinf(az) * cosf(el), sinf(el));
+        fr.time = (float)frame_no / 60.0f;
         fr.fog_color[0] = 0.75f; fr.fog_color[1] = 0.80f; fr.fog_color[2] = 0.85f;
         fr.fog_start = 300.0f;
         fr.fog_end = 2500.0f;

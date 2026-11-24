@@ -2,6 +2,7 @@
 /* Deferred shading: G-buffer + depth -> HDR scene colour (lighting, fog, debug views). */
 #include "common.glsl"
 #include "gbuffer.glsl"
+#include "sky.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 3, r32ui) uniform readonly uimage2D vis_image;
@@ -54,15 +55,20 @@ void main()
         v = normalize(frame.camera.xyz - pos);
     }
 
+    vec2 ndc = (vec2(p) + 0.5) * 2.0 * frame.screen.zw - 1.0;
+    vec4 np = frame.inv_viewproj * vec4(ndc, reversed ? 1.0 : 0.0, 1.0); /* near plane */
+    vec3 dir = normalize(np.xyz / np.w - frame.camera.xyz);
+    vec3 fog_color = sky_enabled() ? sky_fog_color(dir) : frame.fog_color.rgb;
+
     vec3 color;
     if (s.shading == SHADING_EMPTY)
-        color = frame.clear_color.rgb;
+        color = sky_enabled() ? sky_color(dir) : frame.clear_color.rgb;
     else if (s.shading == SHADING_PBR || (frame.options.y != 0u && s.shading == SHADING_UNLIT))
         color = shade_pbr(s, v);
     else
         color = s.albedo + s.emissive;
     if (s.shading != SHADING_EMPTY)
-        color = mix(color, frame.fog_color.rgb, fog_factor(dist));
+        color = mix(color, fog_color, fog_factor(dist));
 
     switch (frame.options.x) { /* debug views */
     case 1u: color = s.albedo; break;

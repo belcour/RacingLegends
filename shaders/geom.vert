@@ -15,12 +15,14 @@ layout(location = 1) out vec4 v_color;
 layout(location = 2) flat out uint v_tex;
 layout(location = 3) out float v_dist;
 layout(location = 4) flat out uint v_tri;
+layout(location = 5) out vec3 v_world;
 
 void main()
 {
     v_uv = in_uv;
     v_color = in_color;
     v_tex = in_tex;
+    v_world = in_pos;
     v_tri = uint(gl_VertexIndex) / 3u; /* non-indexed list: the provoking vertex names the triangle */
     if (pc.mode == 1u) {
         gl_Position = vec4(in_pos, 1.0);

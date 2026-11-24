@@ -39,6 +39,13 @@ typedef struct VkrFrame {
     Vec3 sun_dir;              /* towards the sun; zero = default */
     float sun_color[3];        /* radiance; all zero = default */
     float ambient[3];
+    /* procedural sky (replaces the sky/horizon objects; fog then takes the sky's horizon
+     * colour) */
+    bool procedural_sky;
+    float sky_exposure;        /* 0 = default */
+    float cloud_cover;         /* 0 clear .. 1 overcast */
+    float time;                /* seconds, moves the clouds */
+    float ground_albedo[3];    /* ground beyond the track; all zero = default (grass) */
 } VkrFrame;
 
 Vkr *vkr_create(SDL_Window *window, bool validation);

@@ -7,11 +7,14 @@
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
  *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, H = help,
  *       G = renderer debug view (G-buffer channels), L = PBR lighting preview,
+ *       K = procedural / original sky,
  *       Esc = quit. The key list is shown in the top-left corner.
  *       Free camera: right mouse drag = look, WASD/QE = move.
  * Test variables: GPLSIM_START="dlong,dlat" (metres), GPLDRIVE_CAMERA=0|1|2,
  *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1,
- *                 GPLDRIVE_VIEW=0..6 (debug view, see VkrFrame), GPLDRIVE_PBR=1.
+ *                 GPLDRIVE_VIEW=0..6 (debug view, see VkrFrame), GPLDRIVE_PBR=1,
+ *                 GPLDRIVE_SUN="azimuth,elevation" (degrees, azimuth from +x towards +y),
+ *                 GPLDRIVE_CLOUDS=0..1 (cover), GPLDRIVE_SKY=0 (original sky objects).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,6 +195,7 @@ static const char HELP_TEXT[] =
     "F          fog\n"
     "G          debug view (G-buffer)\n"
     "L          PBR lighting preview\n"
+    "K          sky: procedural / original\n"
     "P          screenshot\n"
     "H          hide this help\n"
     "Esc        quit";
@@ -500,6 +504,15 @@ int main(int argc, char **argv)
     bool running = true, fog = true, shot = false, mouselook = false, show_help = true;
     int debug_view = getenv("GPLDRIVE_VIEW") ? atoi(getenv("GPLDRIVE_VIEW")) : 0;
     bool pbr_preview = getenv("GPLDRIVE_PBR") && atoi(getenv("GPLDRIVE_PBR"));
+    bool procedural_sky = !getenv("GPLDRIVE_SKY") || atoi(getenv("GPLDRIVE_SKY"));
+    float sun_az = 140.0f, sun_el = 55.0f, clouds = 0.45f;
+    if (getenv("GPLDRIVE_SUN"))
+        sscanf(getenv("GPLDRIVE_SUN"), "%f,%f", &sun_az, &sun_el);
+    if (getenv("GPLDRIVE_CLOUDS"))
+        clouds = (float)atof(getenv("GPLDRIVE_CLOUDS"));
+    Vec3 sun_dir = v3(cosf(sun_az * (float)M_PI / 180.0f) * cosf(sun_el * (float)M_PI / 180.0f),
+                      sinf(sun_az * (float)M_PI / 180.0f) * cosf(sun_el * (float)M_PI / 180.0f),
+                      sinf(sun_el * (float)M_PI / 180.0f));
     Help help = help_create(app.vkr);
     float steer = 0.0f, throttle = 0.0f, brake = 0.0f, clutch = 0.0f;
     Vec3 chase_eye = v3(cur.pos[0], cur.pos[1], cur.pos[2] + 3.0f);
@@ -526,6 +539,7 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_H) show_help = !show_help;
                 if (e.key.key == SDLK_G && !e.key.repeat) debug_view = (debug_view + 1) % 7;
                 if (e.key.key == SDLK_L && !e.key.repeat) pbr_preview = !pbr_preview;
+                if (e.key.key == SDLK_K && !e.key.repeat) procedural_sky = !procedural_sky;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (e.button.button == SDL_BUTTON_RIGHT) {
@@ -638,9 +652,9 @@ int main(int argc, char **argv)
         drawlist_reset(&dl);
         Xform bgx = xf_identity();
         bgx.t = eye;
-        if (sky)
+        if (sky && !procedural_sky)
             obj_draw(&ctx, &dl, sky, &bgx);
-        if (horiz)
+        if (horiz && !procedural_sky)
             obj_draw(&ctx, &dl, horiz, &bgx);
         uint32_t background_count = dl.count;
         TrackView tv = {cur.cam_dlong, cur.track_length, 0.0f};
@@ -672,6 +686,10 @@ int main(int argc, char **argv)
         fr.background_count = background_count;
         fr.debug_view = debug_view;
         fr.pbr_preview = pbr_preview;
+        fr.procedural_sky = procedural_sky;
+        fr.sun_dir = sun_dir;
+        fr.cloud_cover = clouds;
+        fr.time = ctx.time;
         fr.overlay_start = dl.count;
         if (show_help)
             help_draw(&help, &dl, w, h);

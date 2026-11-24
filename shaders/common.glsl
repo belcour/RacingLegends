@@ -20,9 +20,11 @@ layout(set = 1, binding = 2) uniform Frame {
     vec4 ambient;     /* sky/ambient radiance */
     uvec4 options;    /* x debug view, y PBR preview, z background vertex count, w painter's order */
     vec4 bias;        /* x first biased vertex, y end, z per-vertex depth scale */
+    vec4 sky;         /* x procedural sky on, y exposure, z cloud cover 0..1, w time (s) */
+    vec4 ground_albedo; /* rgb: the ground beyond the track, seen in the procedural sky */
 } frame;
 
-#define GBUFFER_BINDING_BASE 7
+#define GBUFFER_BINDING_BASE 10
 
 /* texture flags (vkr_texture_create) */
 const uint TEX_CUTOUT = 1u;      /* alpha only 0 / 1 (informational) */
