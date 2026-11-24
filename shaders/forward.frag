@@ -36,9 +36,14 @@ void main()
         if (dot(ng, frame.camera.xyz - v_world) < 0.0)
             ng = -ng;
         vec3 o = v_world + ng * (2e-3 + 2e-5 * v_dist);
-        vec3 l = sky_sun_dir();
+        /* one direction in the sun disc (importance-sampled): soft shadows as in the
+         * deferred pass */
+        vec3 l = sample_sun(random3(uvec2(gl_FragCoord.xy), frame.rt.x, 3u).xy);
         float nl = max(dot(ng, l), 0.0);
-        vec3 e = sky_state.sun_transmittance.rgb * nl * (nl > 0.0 ? visibility(o, l, 1e6, v_tri) : 0.0);
+        vec3 e = vec3(0.0);
+        float pl = sun_pdf(l);
+        if (nl > 0.0 && pl > 0.0)
+            e = sun_radiance(l, 0.0) * nl / pl * visibility(o, l, 1e6, v_tri);
         e += mix(sky_state.irradiance_down.rgb, sky_state.irradiance_up.rgb, 0.5 + 0.5 * ng.z);
         c.rgb = sky_to_display(srgb_to_linear(c.rgb) / SKY_PI * e);
     }

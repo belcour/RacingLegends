@@ -55,13 +55,3 @@ vec3 sample_cosine(vec3 n, vec2 u)
     vec3 b = cross(n, t);
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - u.x, 0.0)));
 }
-
-/* direction inside the sun's disc (soft shadows) */
-vec3 sample_cone(vec3 axis, float cos_max, vec2 u)
-{
-    float cos_t = mix(1.0, cos_max, u.x), sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-    float phi = 6.2831853 * u.y;
-    vec3 t = normalize(abs(axis.z) < 0.999 ? cross(axis, vec3(0, 0, 1)) : cross(axis, vec3(1, 0, 0)));
-    vec3 b = cross(axis, t);
-    return normalize(t * cos(phi) * sin_t + b * sin(phi) * sin_t + axis * cos_t);
-}

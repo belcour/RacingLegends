@@ -14,7 +14,14 @@ const float MIE_EXTINCT = 4.40e-3;
 const float MIE_H = 1.2;
 const float MIE_G = 0.8;
 const vec3 OZONE_ABSORB = vec3(0.650, 1.881, 0.085) * 1e-3;
-const float SUN_ANGULAR_RADIUS = 0.004654; /* 0.2667 degrees */
+/* The sun: a disc of the mean apparent radius (0.2666 deg, 959.6 arcsec), illuminance 1 at
+ * the top of the atmosphere, limb-darkened I(mu)/I(1) = 1 - u (1 - mu) (linear law; u for
+ * roughly 620/550/450 nm, after Neckel & Labs 1994). */
+const float SUN_ANGULAR_RADIUS = 0.0046524;
+const float SUN_SIN_RADIUS = 0.0046524;     /* sin(radius), to this precision the same */
+const float SUN_ONE_MINUS_COS = 1.0822e-5;  /* 1 - cos(radius) = 2 sin^2(radius / 2) */
+const float SUN_SOLID_ANGLE = 6.7999e-5;    /* 2 pi (1 - cos(radius)) sr */
+const vec3 SUN_LIMB_U = vec3(0.50, 0.58, 0.72);
 
 layout(set = 1, binding = 8) uniform sampler2D sky_lut;
 #ifndef SKY_STATE_WRITE
@@ -303,17 +310,81 @@ vec3 sky_to_display(vec3 L)
     return mix(lo, hi, step(vec3(0.0031308), x)); /* sRGB encode: the frame is display-referred */
 }
 
-/* Full sky (display values) along world direction d, with the sun disc. */
-vec3 sky_color(vec3 d)
+/* Angle between d and the sun's centre, precise for small angles (acos of a dot product is
+ * not, at float precision this close to 1). Negative behind the observer. */
+float sun_angle(vec3 d)
 {
-    vec3 L = sky_radiance(d);
-    float c = dot(d, sky_sun_dir());
-    float r = cos(SUN_ANGULAR_RADIUS);
-    if (c > r) {
-        float k = clamp((c - r) / (1.0 - r), 0.0, 1.0);
-        float limb = 0.4 + 0.6 * sqrt(k);
-        L += sky_state.sun_transmittance.rgb * limb / (SKY_PI * SUN_ANGULAR_RADIUS * SUN_ANGULAR_RADIUS);
+    vec3 s = sky_sun_dir();
+    float sin_t = length(cross(d, s));
+    return dot(d, s) > 0.0 ? asin(min(sin_t, 1.0)) : -1.0;
+}
+
+bool in_sun_disc(vec3 d)
+{
+    float a = sun_angle(d);
+    return a >= 0.0 && a < SUN_ANGULAR_RADIUS;
+}
+
+/* Radiance of the sun disc along d (0 outside), through the atmosphere. Normalised so the
+ * disc integrates to the transmitted illuminance: the limb law averages to 1 - u/3. `aa` is
+ * the angular size of a pixel for an anti-aliased edge (0 = hard edge, for lighting). */
+vec3 sun_radiance(vec3 d, float aa)
+{
+    float a = sun_angle(d);
+    if (a < 0.0)
+        return vec3(0.0);
+    float cover = aa > 0.0 ? clamp((SUN_ANGULAR_RADIUS - a) / aa + 0.5, 0.0, 1.0)
+                           : (a < SUN_ANGULAR_RADIUS ? 1.0 : 0.0);
+    if (cover <= 0.0)
+        return vec3(0.0);
+    float r = min(a / SUN_ANGULAR_RADIUS, 1.0);
+    float mu = sqrt(max(1.0 - r * r, 0.0));
+    vec3 limb = 1.0 - SUN_LIMB_U * (1.0 - mu);
+    return sky_state.sun_transmittance.rgb * limb * cover / (SUN_SOLID_ANGLE * (1.0 - SUN_LIMB_U / 3.0));
+}
+
+/* Sampling the disc in proportion to its limb-darkened radiance (luminance-weighted limb
+ * coefficient), so the sun's estimator is nearly constant. Small-angle disc: radial
+ * position r = angle / radius, mu = sqrt(1 - r^2). */
+const float SUN_SAMPLE_U = 0.58;
+
+/* solid-angle pdf of sample_sun() (0 outside the disc) */
+float sun_pdf(vec3 d)
+{
+    float a = sun_angle(d);
+    if (a < 0.0 || a >= SUN_ANGULAR_RADIUS)
+        return 0.0;
+    float r = a / SUN_ANGULAR_RADIUS, mu = sqrt(max(1.0 - r * r, 0.0));
+    return (1.0 - SUN_SAMPLE_U * (1.0 - mu)) / (SUN_SOLID_ANGLE * (1.0 - SUN_SAMPLE_U / 3.0));
+}
+
+vec3 sample_sun(vec2 u)
+{
+    /* invert F(mu) = [(1 - k)(1 - mu^2) + 2k/3 (1 - mu^3)] / (1 - k/3) = u.x (Newton) */
+    const float k = SUN_SAMPLE_U;
+    float target = u.x * (1.0 - k / 3.0);
+    float mu = sqrt(max(1.0 - u.x, 0.0));
+    for (int i = 0; i < 4; i++) {
+        float f = (1.0 - k) * (1.0 - mu * mu) + 2.0 * k / 3.0 * (1.0 - mu * mu * mu) - target;
+        float df = -2.0 * mu * (1.0 - k) - 2.0 * k * mu * mu;
+        mu = clamp(mu - f / min(df, -1e-6), 0.0, 1.0);
     }
+    float r = sqrt(max(1.0 - mu * mu, 0.0));
+    float theta = r * SUN_ANGULAR_RADIUS;
+    float s_half = sin(0.5 * theta);
+    float cos_t = 1.0 - 2.0 * s_half * s_half, sin_t = sin(theta);
+    vec3 axis = sky_sun_dir();
+    float phi = 6.2831853 * u.y;
+    vec3 t = normalize(abs(axis.z) < 0.999 ? cross(axis, vec3(0, 0, 1)) : cross(axis, vec3(1, 0, 0)));
+    vec3 b = cross(axis, t);
+    return normalize(t * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + axis * cos_t);
+}
+
+/* Full sky (display values) along world direction d, with the sun disc; `pixel_angle` is
+ * the angular size of a pixel (disc edge anti-aliasing). */
+vec3 sky_color(vec3 d, float pixel_angle)
+{
+    vec3 L = sky_radiance(d) + sun_radiance(d, pixel_angle);
     L = sky_clouds(d, L);
     return sky_to_display(L);
 }

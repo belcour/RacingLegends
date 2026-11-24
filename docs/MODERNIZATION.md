@@ -85,7 +85,11 @@ cloud panoramas (`page03*.mip`), a cap at 2 km (`skyindex.mip`) and a ground pla
   integrated each frame into a 192×108 sky-view LUT (square-root elevation mapping around
   the horizon, azimuth relative to the sun), with a planet ground of configurable albedo
   below the horizon and a crude isotropic multiple-scattering term;
-* the sun disc (limb darkened, coloured by the transmittance from the camera);
+* the sun: a disc of the true mean apparent radius (0.2666°, solid angle 6.80e-5 sr),
+  radiance = transmitted illuminance / solid angle, limb-darkened with the linear law
+  1 − u(1 − μ) (u = 0.50/0.58/0.72 for red/green/blue) and normalised by 1 − u/3 so the
+  disc integrates exactly to the sun's irradiance; float-precise angle tests (asin of the
+  cross product), anti-aliased edge;
 * one procedural cloud layer (fBm, 1.8 km up, drifting with `VkrFrame.time`, coverage
   `cloud_cover`), lit by the sun transmittance and the zenith radiance;
 * exposure + a soft shoulder + sRGB encoding to display values, because the rest of the frame
@@ -101,15 +105,23 @@ shadowed by the one hiding it). Lambertian surfaces, albedo = texture × vertex 
 decoded from sRGB, lit by the procedural sky. `objdraw` then runs with
 `DrawContext.unlit` (no fake per-vertex lighting) and emits vertex normals
 (`DrawVertex.normal`, packed snorm 10:10:10, interpolated by the resolve pass). Per pixel,
+the incoming light is split into the atmosphere (sky-view LUT) and the sun disc, with
 one sample of each:
-* **sun**: a direction inside the sun's disc (soft shadows), irradiance = transmittance ×
-  cos, with a shadow ray;
+* **sun**: a direction in the disc drawn in proportion to its limb-darkened radiance
+  (radial CDF inverted by Newton steps; `sample_sun`/`sun_pdf`), so the estimator is
+  nearly constant (a uniform disc sample made sunlit areas noisy). Soft shadows follow from
+  the disc's true size;
 * **sky**: one direction, chosen by one-sample MIS (balance heuristic, 50/50) between
   importance sampling of the sky (`sky_dist.comp` builds a marginal/conditional CDF over
   the sky-view LUT texels each frame, weight = luminance × solid angle; `sky_sample` /
   `sky_pdf` in `sky.glsl`) and cosine sampling. Pure sky sampling leaves surfaces that face
   away from the bright sky with mostly wasted samples. Estimator
-  `L·cos·V / (½p_sky + ½p_cos)`.
+  `L·cos·V / (½p_sky + ½p_cos)`. When it lands in the sun's disc it also carries the sun.
+
+The sun part therefore has two strategies, combined with the balance heuristic: each
+sample adds `L_sun·cos·V / (p_sun + p_mix)`. Checked: the sunlit irradiance is unchanged
+(the disc integrates to the same illuminance), the disc measures 7.5 px at 60°/900 px
+(7.3 px expected).
 
 Visibility uses **hardware ray tracing** (`VK_KHR_acceleration_structure` +
 `VK_KHR_ray_query`): every frame a BLAS is built straight from the frame's vertex buffer

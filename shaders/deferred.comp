@@ -15,10 +15,20 @@ layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D scene_color;
 
 const float PI = 3.14159265;
 
-/* Lambertian reflection of the sun (one jittered sample in its disc) and the sky (one
- * sample drawn from the sky's own distribution), both with ray-traced visibility. One
- * sample per pixel: noisy until accumulation/denoising exists. */
-const float SKY_SAMPLE_PROB = 0.5; /* share of sky samples drawn from the sky distribution */
+/* Lambertian reflection of the sky, sun included, with ray-traced visibility. The incoming
+ * light is split into the atmosphere (sky-view LUT) and the sun disc:
+ *  - one "sky" sample, one-sample MIS between importance sampling of the LUT and cosine
+ *    sampling (p_mix); it carries the LUT radiance, and the sun's too when it lands in the
+ *    disc;
+ *  - one sample over the sun disc in proportion to its limb-darkened radiance (p_sun).
+ * The sun part has two strategies: balance heuristic, each sample adds
+ * L_sun cos V / (p_sun + p_mix). Two rays per pixel; noisy until accumulation exists. */
+const float SKY_SAMPLE_PROB = 0.5; /* share of sky samples drawn from the LUT distribution */
+
+float mix_pdf(vec3 w, vec3 n)
+{
+    return SKY_SAMPLE_PROB * sky_pdf(w) + (1.0 - SKY_SAMPLE_PROB) * max(dot(n, w), 0.0) / SKY_PI;
+}
 
 vec3 shade_lambert(ivec2 p, GSurface s, vec3 dir, bool grey)
 {
@@ -38,15 +48,17 @@ vec3 shade_lambert(ivec2 p, GSurface s, vec3 dir, bool grey)
     vec3 u_sun = random3(uvec2(p), frame.rt.x, 0u);
     vec3 u_sky = random3(uvec2(p), frame.rt.x, 1u);
 
-    vec3 l = sample_cone(sky_sun_dir(), cos(SUN_ANGULAR_RADIUS), u_sun.xy);
+    /* sun disc sample */
+    vec3 e = vec3(0.0);
+    vec3 l = sample_sun(u_sun.xy);
     float nl = dot(ng, l) > 0.0 ? max(dot(n, l), 0.0) : 0.0;
-    vec3 e_sun = vec3(0.0);
-    if (nl > 0.0)
-        e_sun = sky_state.sun_transmittance.rgb * nl * visibility(o, l, 1e6, tri);
+    if (nl > 0.0) {
+        vec3 L = sun_radiance(l, 0.0);
+        e += L * nl / (sun_pdf(l) + mix_pdf(l, n)) * visibility(o, l, 1e6, tri);
+    }
 
-    /* One sky sample, one-sample MIS (balance heuristic) between the sky's importance
-     * sampling and cosine sampling around n: the sky distribution alone puts most samples
-     * behind surfaces that face away from the sun. */
+    /* sky sample: LUT importance sampling or cosine (the LUT alone puts most samples behind
+     * surfaces that face away from the sun) */
     vec3 w;
     if (random3(uvec2(p), frame.rt.x, 2u).x < SKY_SAMPLE_PROB) {
         float unused;
@@ -55,12 +67,15 @@ vec3 shade_lambert(ivec2 p, GSurface s, vec3 dir, bool grey)
         w = sample_cosine(n, u_sky.xy);
     }
     float nw = dot(ng, w) > 0.0 ? max(dot(n, w), 0.0) : 0.0;
-    float pdf = SKY_SAMPLE_PROB * sky_pdf(w) + (1.0 - SKY_SAMPLE_PROB) * max(dot(n, w), 0.0) / SKY_PI;
-    vec3 e_sky = vec3(0.0);
-    if (nw > 0.0 && pdf > 0.0)
-        e_sky = sky_radiance(w) * nw / pdf * visibility(o, w, 1e6, tri);
+    float pm = mix_pdf(w, n);
+    if (nw > 0.0 && pm > 0.0) {
+        vec3 f = sky_radiance(w) * nw / pm;
+        if (in_sun_disc(w))
+            f += sun_radiance(w, 0.0) * nw / (sun_pdf(w) + pm);
+        e += f * visibility(o, w, 1e6, tri);
+    }
 
-    return albedo / SKY_PI * (e_sun + e_sky) + s.emissive;
+    return albedo / SKY_PI * e + s.emissive;
 }
 
 uint hash(uint x)
@@ -92,11 +107,13 @@ void main()
     vec2 ndc = (vec2(p) + 0.5) * 2.0 * frame.screen.zw - 1.0;
     vec4 np = frame.inv_viewproj * vec4(ndc, reversed ? 1.0 : 0.0, 1.0); /* near plane */
     vec3 dir = normalize(np.xyz / np.w - frame.camera.xyz);
+    vec4 np1 = frame.inv_viewproj * vec4(ndc + vec2(2.0 * frame.screen.z, 0.0), reversed ? 1.0 : 0.0, 1.0);
+    float pixel_angle = length(cross(dir, normalize(np1.xyz / np1.w - frame.camera.xyz)));
     vec3 fog_color = sky_enabled() ? sky_fog_color(dir) : frame.fog_color.rgb;
 
     vec3 color;
     if (s.shading == SHADING_EMPTY)
-        color = sky_enabled() ? sky_color(dir) : frame.clear_color.rgb;
+        color = sky_enabled() ? sky_color(dir, pixel_angle) : frame.clear_color.rgb;
     else if (s.shading == SHADING_PBR || (frame.options.y != 0u && s.shading == SHADING_UNLIT))
         color = sky_to_display(shade_lambert(p, s, dir, frame.options.x == 7u));
     else
