@@ -69,6 +69,17 @@ void drawlist_reset(DrawList *dl)
     dl->polys = 0;
 }
 
+static DrawVertex *dl_alloc(DrawList *dl, uint32_t n);
+
+void drawlist_append(DrawList *dst, const DrawList *src)
+{
+    if (!src->count)
+        return;
+    DrawVertex *v = dl_alloc(dst, src->count);
+    memcpy(v, src->v, sizeof *v * src->count);
+    dst->polys += src->polys;
+}
+
 void drawlist_free(DrawList *dl)
 {
     free(dl->v);
@@ -110,6 +121,18 @@ static void child(Walker *w, uint32_t off)
 {
     if (valid_child(w, off))
         exec(w, off);
+}
+
+/* A branch the camera-side tests skip (faces turned away from the camera). Drawn into
+ * DrawContext.hidden when the caller wants it (ray tracing needs the whole shape). */
+static void hidden_child(Walker *w, uint32_t off)
+{
+    if (!w->ctx->hidden)
+        return;
+    DrawList *save = w->out;
+    w->out = w->ctx->hidden;
+    child(w, off);
+    w->out = save;
 }
 
 /* Plane test of the original (0x4c7880): true when the camera is on the plane's front side. */
@@ -411,20 +434,28 @@ static void exec(Walker *w, uint32_t off)
     case P3_BSP_FRONT:
         if (camera_in_front(w, W(w, off, 1)))
             child(w, W(w, off, 2));
+        else
+            hidden_child(w, W(w, off, 2));
         break;
-    case P3_BSP_2:
-        child(w, W(w, off, camera_in_front(w, W(w, off, 1)) ? 2 : 3));
+    case P3_BSP_2: {
+        bool front = camera_in_front(w, W(w, off, 1));
+        child(w, W(w, off, front ? 2 : 3));
+        hidden_child(w, W(w, off, front ? 3 : 2));
         break;
+    }
     case P3_BSP_3:
         if (!camera_in_front(w, W(w, off, 1))) {
             child(w, W(w, off, 2)); child(w, W(w, off, 4)); child(w, W(w, off, 5));
+            hidden_child(w, W(w, off, 3));
         } else {
             child(w, W(w, off, 5)); child(w, W(w, off, 3)); child(w, W(w, off, 2));
+            hidden_child(w, W(w, off, 4));
         }
         break;
     case P3_BSP_3B:
         if (!camera_in_front(w, W(w, off, 1))) {
             child(w, W(w, off, 2)); child(w, W(w, off, 4));
+            hidden_child(w, W(w, off, 3));
         } else {
             child(w, W(w, off, 4)); child(w, W(w, off, 3)); child(w, W(w, off, 2));
         }

@@ -231,6 +231,7 @@ int main(int argc, char **argv)
     ctx.lod_scale = 1.0f;
     ctx.light_dir = v3_norm(v3(0.4f, -0.3f, 1.0f));
     DrawList dl = {0};
+    DrawList hidden = {0}; /* parts facing away from the camera, for ray-traced shadows */
     Xform id = xf_identity();
     bool fog = false, running = true, mouselook = false, lod = true, shot = false;
     bool cockpit = false;
@@ -301,6 +302,8 @@ int main(int argc, char **argv)
         ctx.lod_scale = lod ? 1.0f : 0.0f;
         ctx.unlit = lighting;
         drawlist_reset(&dl);
+        drawlist_reset(&hidden);
+        ctx.hidden = NULL; /* the background never casts shadows */
         if ((sky || horiz) && classic_sky) {
             /* Background objects follow the camera, drawn first (0 = painter's back). */
             Xform bgx = xf_identity();
@@ -311,6 +314,7 @@ int main(int argc, char **argv)
                 obj_draw(&ctx, &dl, horiz, &bgx);
         }
         uint32_t background_count = dl.count;
+        ctx.hidden = lighting ? &hidden : NULL;
         if (car) {
             /* Cars are drawn through their HAND entry points, as the game does. */
             /* not the "shadow" card: see gpldrive.c */
@@ -318,6 +322,9 @@ int main(int argc, char **argv)
         } else {
             obj_draw(&ctx, &dl, obj, &id);
         }
+        ctx.hidden = NULL;
+        uint32_t hidden_start = hidden.count ? dl.count : 0;
+        drawlist_append(&dl, &hidden);
 
         build_time += (double)(SDL_GetPerformanceCounter() - t_build) /
                       (double)SDL_GetPerformanceFrequency();
@@ -334,6 +341,7 @@ int main(int argc, char **argv)
          * lower surface would be shadowed by the one it hides */
         fr.depth_test = depth || lighting;
         fr.background_count = background_count;
+        fr.hidden_start = hidden_start;
         fr.fog = fog;
         fr.procedural_sky = track && !classic_sky;
         fr.lighting = lighting;
@@ -374,6 +382,7 @@ int main(int argc, char **argv)
         printf("%d frames, scene build %.3f ms/frame average\n", frame_no,
                build_time * 1000.0 / frame_no);
     drawlist_free(&dl);
+    drawlist_free(&hidden);
     vkr_destroy(v.vkr);
     SDL_DestroyWindow(win);
     SDL_Quit();

@@ -1469,6 +1469,8 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
     uint32_t end = fr->overlay_start && fr->overlay_start < count ? fr->overlay_start : count;
     if (end < bg)
         end = bg;
+    /* bg..raster_end rasterised; bg..end (with the hidden parts) in the ray tracing BVH */
+    uint32_t raster_end = fr->hidden_start > bg && fr->hidden_start < end ? fr->hidden_start : end;
     VkCompareOp depth_op = fr->reverse_z ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
 
     VkCommandBuffer cmd = f->cmd;
@@ -1546,12 +1548,12 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
             vkCmdSetDepthCompareOp(cmd, depth_op);
             vkCmdDraw(cmd, bg, 1, 0, 0);
         }
-        if (end > bg) {
+        if (raster_end > bg) {
             /* without depth testing (painter's order), still record the last depth drawn */
             vkCmdSetDepthTestEnable(cmd, VK_TRUE);
             vkCmdSetDepthWriteEnable(cmd, VK_TRUE);
             vkCmdSetDepthCompareOp(cmd, fr->depth_test ? depth_op : VK_COMPARE_OP_ALWAYS);
-            vkCmdDraw(cmd, end - bg, 1, bg, 0);
+            vkCmdDraw(cmd, raster_end - bg, 1, bg, 0);
         }
         vkCmdEndRendering(cmd);
     }
@@ -1600,14 +1602,14 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
                               .pDepthAttachment = &depth};
         vkCmdBeginRendering(cmd, &ri);
         set_viewport(r, cmd);
-        if (end > bg) {
+        if (raster_end > bg) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->forward_pipeline);
             push_mode(r, cmd, 0);
             /* painter's mode: forward.frag compares submission order with the visibility id */
             vkCmdSetDepthTestEnable(cmd, fr->depth_test);
             vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
             vkCmdSetDepthCompareOp(cmd, depth_op);
-            vkCmdDraw(cmd, end - bg, 1, bg, 0);
+            vkCmdDraw(cmd, raster_end - bg, 1, bg, 0);
         }
         vkCmdEndRendering(cmd);
     }

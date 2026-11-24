@@ -15,7 +15,9 @@
  *                 GPLDRIVE_VIEW=0..7 (debug view, see VkrFrame), GPLDRIVE_LIGHTING=0|1,
  *                 GPLDRIVE_SUN="azimuth,elevation" (degrees, azimuth from +x towards +y),
  *                 GPLDRIVE_CLOUDS=0..1 (cover), GPLDRIVE_SKY=0 (original sky objects),
- *                 GPLDRIVE_EXPOSURE (default: renderer's).
+ *                 GPLDRIVE_EXPOSURE (default: renderer's),
+ *                 GPLDRIVE_ORBIT="yaw,pitch,distance" (chase camera fixed around the car,
+ *                 degrees relative to its heading, metres).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -477,6 +479,7 @@ int main(int argc, char **argv)
     ctx.lod_scale = 1.0f;
     ctx.light_dir = v3_norm(v3(0.4f, -0.3f, 1.0f));
     DrawList dl = {0};
+    DrawList hidden = {0}; /* parts facing away from the camera, for ray-traced shadows */
     CarAnim anim = {0};
     caranim_init(&anim, app.lib, carobj, car);
 
@@ -620,7 +623,14 @@ int main(int argc, char **argv)
         Vec3 fwd_car = v3(carx.r[0][0], carx.r[1][0], carx.r[2][0]);
         Vec3 flat = v3_norm(v3(fwd_car.x, fwd_car.y, 0.0f));
         Vec3 eye, target;
-        if (camera == 0) {
+        const char *orbit = getenv("GPLDRIVE_ORBIT");
+        if (camera == 0 && orbit) {
+            float oy = 0, op = 30, od = 6;
+            sscanf(orbit, "%f,%f,%f", &oy, &op, &od);
+            float a = atan2f(flat.y, flat.x) + oy * (float)M_PI / 180.0f, e = op * (float)M_PI / 180.0f;
+            target = v3_add(carx.t, v3(0, 0, 0.2f));
+            eye = v3_add(target, v3_scale(v3(cosf(a) * cosf(e), sinf(a) * cosf(e), sinf(e)), od));
+        } else if (camera == 0) {
             Vec3 want = v3_add(carx.t, v3_add(v3_scale(flat, -7.5f), v3(0, 0, 2.2f)));
             chase_eye = v3_add(chase_eye, v3_scale(v3_sub(want, chase_eye), fminf(1.0f, dt * 6.0f)));
             eye = chase_eye;
@@ -653,6 +663,8 @@ int main(int argc, char **argv)
         sim.link->controls.camera[1] = eye.y;
         sim.link->controls.camera[2] = eye.z;
         drawlist_reset(&dl);
+        drawlist_reset(&hidden);
+        ctx.hidden = NULL; /* the background never casts shadows */
         Xform bgx = xf_identity();
         bgx.t = eye;
         if (sky && !procedural_sky)
@@ -660,6 +672,7 @@ int main(int argc, char **argv)
         if (horiz && !procedural_sky)
             obj_draw(&ctx, &dl, horiz, &bgx);
         uint32_t background_count = dl.count;
+        ctx.hidden = lighting_on ? &hidden : NULL;
         TrackView tv = {cur.cam_dlong, cur.track_length, 0.0f};
         {
             Vec3 look = v3_sub(target, eye);
@@ -672,6 +685,9 @@ int main(int argc, char **argv)
          * it tilts with the body and cuts into the track; shadows come from the lighting. */
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
         ctx.noverrides = 0;
+        ctx.hidden = NULL;
+        uint32_t hidden_start = hidden.count ? dl.count : 0;
+        drawlist_append(&dl, &hidden);
 
         int w, h;
         SDL_GetWindowSizeInPixels(win, &w, &h);
@@ -695,6 +711,7 @@ int main(int argc, char **argv)
         fr.sky_exposure = getenv("GPLDRIVE_EXPOSURE") ? (float)atof(getenv("GPLDRIVE_EXPOSURE")) : 0.0f;
         fr.time = ctx.time;
         fr.overlay_start = dl.count;
+        fr.hidden_start = hidden_start;
         if (show_help)
             help_draw(&help, &dl, w, h);
         if (fr.overlay_start == dl.count)
@@ -733,6 +750,7 @@ int main(int argc, char **argv)
 
     sim_stop(&sim);
     drawlist_free(&dl);
+    drawlist_free(&hidden);
     vkr_destroy(app.vkr);
     SDL_DestroyWindow(win);
     SDL_Quit();

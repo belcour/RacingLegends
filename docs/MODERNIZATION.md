@@ -114,7 +114,11 @@ one sample of each:
 Visibility uses **hardware ray tracing** (`VK_KHR_acceleration_structure` +
 `VK_KHR_ray_query`): every frame a BLAS is built straight from the frame's vertex buffer
 (world triangles, background and overlay excluded; prefer-fast-build) under a one-instance
-TLAS. Geometry is non-opaque, so `raytrace.glsl` alpha-tests cut-out and translucent
+TLAS. The original's camera-side plane tests (`P3_BSP_FRONT`/`_2`/`_3`/`_3B`) leave out
+faces turned away from the camera (e.g. a tyre's far sidewall), which the sun still sees:
+`objdraw` walks those skipped branches into `DrawContext.hidden`, and the front ends append
+that list after the world (`VkrFrame.hidden_start`). It goes into the BVH only, never
+rasterised, so the raster output stays the original's. Geometry is non-opaque, so `raytrace.glsl` alpha-tests cut-out and translucent
 polygons (fences cast fence shadows) and skips the shading triangle itself. Ray origins
 come from the exact view-ray/triangle-plane intersection, offset along the face normal.
 Translucent polygons (forward pass) get the sun with a shadow ray plus the sky irradiance

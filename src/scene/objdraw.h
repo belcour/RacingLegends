@@ -60,12 +60,17 @@ typedef struct DrawContext {
     bool unlit;       /* no per-vertex lighting from normals: base colours for the renderer's
                          own lighting (normals are emitted either way) */
     uint32_t vars[1024];
+    DrawList *hidden; /* if set, parts the camera-side plane tests skip (P3_BSP_*: faces
+                         turned away from the camera) go here instead of being dropped:
+                         invisible, but needed whole for ray-traced shadows */
     const NodeOverride *overrides;
     int noverrides;
 } DrawContext;
 
 void drawlist_reset(DrawList *dl);
 void drawlist_free(DrawList *dl);
+/* Append src's triangles to dst. */
+void drawlist_append(DrawList *dst, const DrawList *src);
 
 /* Draw `obj` placed with `xf` (object -> world). */
 void obj_draw(DrawContext *ctx, DrawList *out, const Obj3D *obj, const Xform *xf);

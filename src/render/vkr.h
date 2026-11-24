@@ -31,6 +31,9 @@ typedef struct VkrFrame {
                                   so coplanar polygons resolve in submission (painter's) order */
     uint32_t overlay_start;    /* vertices from here on: 2D overlay in NDC (no depth, no fog);
                                   0 = none */
+    uint32_t hidden_start;     /* vertices from here up to the overlay: ray tracing only (parts
+                                  the camera doesn't see: DrawContext.hidden), not drawn;
+                                  0 = none */
     const char *capture_path;  /* if set, save this frame as PNG */
     /* deferred shading */
     int debug_view;            /* 0 final, 1 albedo, 2 normal, 3 material, 4 depth,
