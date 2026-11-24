@@ -293,7 +293,7 @@ int main(int argc, char **argv)
         uint32_t background_count = dl.count;
         if (car) {
             /* Cars are drawn through their HAND entry points, as the game does. */
-            obj_draw_node(&ctx, &dl, obj, &id, obj3d_handle(obj, "shadow"));
+            /* not the "shadow" card: see gpldrive.c */
             obj_draw_node(&ctx, &dl, obj, &id, obj3d_handle(obj, cockpit ? "cockpit" : "car"));
         } else {
             obj_draw(&ctx, &dl, obj, &id);

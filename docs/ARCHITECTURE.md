@@ -147,6 +147,13 @@ struct Vertex {         /* screen space */
   car `ptach`, `poilp`, `pfuel`, `pvoltage` (gauges), `rfwheel`/`rfhubframe`… (wheels),
   `head`, `arml`/`armr`, `steer`, `shifter`, and entry points `car`, `cockpit`, `shadow`.
   The car root just lays these out side by side (20 m offsets) for authoring.
+  `shadow` is one quad (Lotus: x −1.665…2.6, y ±1.12, z −0.3 in the car frame, 2 cm above
+  the tyre contact patch), textured with `<car>shad.mip` (black, soft alpha) and vertex
+  alpha 0xde. The game has a "type of car shadows" option (`[Graphics] shadows`, global
+  0x7745f8, default 2, registered at 0x486e00). TODO(verify): how each type places the
+  card (car frame or projected onto the track). Our front ends don't draw it: fixed in the
+  car frame, it tilts with the body and cuts into the track under depth testing. Shadows
+  will come from the renderer's lighting.
 
 * **Tracks**: `<track>.3do` (root = list of section groups + `0x10` lookup tables) plus
   `SKY.3DO` (5-vertex dome, ±50.8 km) and `HORIZ.3DO` (10 km textured ring), both centred on the

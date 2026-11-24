@@ -651,7 +651,8 @@ int main(int argc, char **argv)
         track_draw(&ctx, &dl, trackobj, &tv);
         ctx.overrides = anim.ov;
         ctx.noverrides = caranim_update(&anim, &cur, alpha);
-        obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, "shadow"));
+        /* The "shadow" entry point (a dark textured card fixed in the car frame) is not drawn:
+         * it tilts with the body and cuts into the track; shadows come from the lighting. */
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
         ctx.noverrides = 0;
 
