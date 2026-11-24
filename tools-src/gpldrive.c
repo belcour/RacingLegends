@@ -6,15 +6,16 @@
  *
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
  *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, H = help,
- *       G = renderer debug view (G-buffer channels), L = PBR lighting preview,
+ *       G = renderer debug view (G-buffer channels), L = lighting (ray-traced shadows),
  *       K = procedural / original sky,
  *       Esc = quit. The key list is shown in the top-left corner.
  *       Free camera: right mouse drag = look, WASD/QE = move.
  * Test variables: GPLSIM_START="dlong,dlat" (metres), GPLDRIVE_CAMERA=0|1|2,
  *                 GPLDRIVE_EYE="x,y,z,yaw,pitch" (free camera), GPL_TRACKDEBUG=1,
- *                 GPLDRIVE_VIEW=0..6 (debug view, see VkrFrame), GPLDRIVE_PBR=1,
+ *                 GPLDRIVE_VIEW=0..7 (debug view, see VkrFrame), GPLDRIVE_LIGHTING=0|1,
  *                 GPLDRIVE_SUN="azimuth,elevation" (degrees, azimuth from +x towards +y),
- *                 GPLDRIVE_CLOUDS=0..1 (cover), GPLDRIVE_SKY=0 (original sky objects).
+ *                 GPLDRIVE_CLOUDS=0..1 (cover), GPLDRIVE_SKY=0 (original sky objects),
+ *                 GPLDRIVE_EXPOSURE (default: renderer's).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,7 +195,7 @@ static const char HELP_TEXT[] =
     "           (free: right drag + WASD/QE)\n"
     "F          fog\n"
     "G          debug view (G-buffer)\n"
-    "L          PBR lighting preview\n"
+    "L          lighting (ray-traced)\n"
     "K          sky: procedural / original\n"
     "P          screenshot\n"
     "H          hide this help\n"
@@ -281,6 +282,7 @@ static void overlay_rect(DrawList *dl, int sw, int sh, float x0, float y0, float
         v->uv[1] = c[i][3];
         v->color = color;
         v->tex = tex;
+        v->normal = 0;
     }
 }
 
@@ -503,7 +505,7 @@ int main(int argc, char **argv)
     int fps = 0, frame_no = 0; /* camera: 0 chase, 1 cockpit, 2 free */
     bool running = true, fog = true, shot = false, mouselook = false, show_help = true;
     int debug_view = getenv("GPLDRIVE_VIEW") ? atoi(getenv("GPLDRIVE_VIEW")) : 0;
-    bool pbr_preview = getenv("GPLDRIVE_PBR") && atoi(getenv("GPLDRIVE_PBR"));
+    bool lighting_on = !getenv("GPLDRIVE_LIGHTING") || atoi(getenv("GPLDRIVE_LIGHTING"));
     bool procedural_sky = !getenv("GPLDRIVE_SKY") || atoi(getenv("GPLDRIVE_SKY"));
     float sun_az = 140.0f, sun_el = 55.0f, clouds = 0.45f;
     if (getenv("GPLDRIVE_SUN"))
@@ -537,8 +539,8 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_F) fog = !fog;
                 if (e.key.key == SDLK_P) shot = true;
                 if (e.key.key == SDLK_H) show_help = !show_help;
-                if (e.key.key == SDLK_G && !e.key.repeat) debug_view = (debug_view + 1) % 7;
-                if (e.key.key == SDLK_L && !e.key.repeat) pbr_preview = !pbr_preview;
+                if (e.key.key == SDLK_G && !e.key.repeat) debug_view = (debug_view + 1) % 8;
+                if (e.key.key == SDLK_L && !e.key.repeat) lighting_on = !lighting_on;
                 if (e.key.key == SDLK_K && !e.key.repeat) procedural_sky = !procedural_sky;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -646,6 +648,7 @@ int main(int argc, char **argv)
         }
 
         ctx.camera = eye;
+        ctx.unlit = lighting_on; /* base colours: the renderer lights them */
         sim.link->controls.camera[0] = eye.x;
         sim.link->controls.camera[1] = eye.y;
         sim.link->controls.camera[2] = eye.z;
@@ -685,10 +688,11 @@ int main(int argc, char **argv)
         fr.order_bias = 1e-7f;
         fr.background_count = background_count;
         fr.debug_view = debug_view;
-        fr.pbr_preview = pbr_preview;
+        fr.lighting = lighting_on;
         fr.procedural_sky = procedural_sky;
         fr.sun_dir = sun_dir;
         fr.cloud_cover = clouds;
+        fr.sky_exposure = getenv("GPLDRIVE_EXPOSURE") ? (float)atof(getenv("GPLDRIVE_EXPOSURE")) : 0.0f;
         fr.time = ctx.time;
         fr.overlay_start = dl.count;
         if (show_help)

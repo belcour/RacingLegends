@@ -36,16 +36,29 @@ set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_INCS)
 set(SHADER_HEADERS ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/gbuffer.glsl
-    ${CMAKE_SOURCE_DIR}/shaders/gbuffer_layout.h ${CMAKE_SOURCE_DIR}/shaders/sky.glsl)
-foreach(sh geom.vert vis.frag forward.frag resolve.comp deferred.comp sky.comp fullscreen.vert composite.frag)
+    ${CMAKE_SOURCE_DIR}/shaders/gbuffer_layout.h ${CMAKE_SOURCE_DIR}/shaders/sky.glsl
+    ${CMAKE_SOURCE_DIR}/shaders/raytrace.glsl)
+# glsl_shader(<output name> <source> [defines...]): one SPIR-V variant
+function(glsl_shader name src)
+  set(defs)
+  foreach(d ${ARGN})
+    list(APPEND defs -D${d})
+  endforeach()
   add_custom_command(
-    OUTPUT ${SHADER_OUT}/${sh}.inc
-    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c -I ${CMAKE_SOURCE_DIR}/shaders
-            -o ${SHADER_OUT}/${sh}.inc ${CMAKE_SOURCE_DIR}/shaders/${sh}
-    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${sh} ${SHADER_HEADERS}
-    COMMENT "glslc ${sh}")
-  list(APPEND SHADER_INCS ${SHADER_OUT}/${sh}.inc)
+    OUTPUT ${SHADER_OUT}/${name}.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c -I ${CMAKE_SOURCE_DIR}/shaders ${defs}
+            -o ${SHADER_OUT}/${name}.inc ${CMAKE_SOURCE_DIR}/shaders/${src}
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${src} ${SHADER_HEADERS}
+    COMMENT "glslc ${name}")
+  set(SHADER_INCS ${SHADER_INCS} ${SHADER_OUT}/${name}.inc PARENT_SCOPE)
+endfunction()
+foreach(sh geom.vert vis.frag forward.frag resolve.comp deferred.comp sky.comp sky_dist.comp
+           fullscreen.vert composite.frag)
+  glsl_shader(${sh} ${sh})
 endforeach()
+# ray-traced lighting variants (VK_KHR_ray_query), used when the device supports them
+glsl_shader(deferred_rt.comp deferred.comp USE_RT)
+glsl_shader(forward_rt.frag forward.frag USE_RT)
 add_custom_target(shaders DEPENDS ${SHADER_INCS})
 
 # Vulkan renderer.

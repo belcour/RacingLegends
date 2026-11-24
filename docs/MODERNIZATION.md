@@ -95,6 +95,38 @@ the sky behind it (deferred and forward passes). Sun direction: `VkrFrame.sun_di
 (gpldrive `GPLDRIVE_SUN="az,el"`, gplview `--sun AZ EL`). Next: aerial perspective in place
 of the linear fog, sky ambient for the PBR lighting.
 
+**Lighting** (`VkrFrame.lighting`; gpldrive `L`, on by default; gplview `--lighting`/`R`,
+which also turns the depth test on: in painter's order an overdrawn lower surface would be
+shadowed by the one hiding it). Lambertian surfaces, albedo = texture × vertex colour
+decoded from sRGB, lit by the procedural sky. `objdraw` then runs with
+`DrawContext.unlit` (no fake per-vertex lighting) and emits vertex normals
+(`DrawVertex.normal`, packed snorm 10:10:10, interpolated by the resolve pass). Per pixel,
+one sample of each:
+* **sun**: a direction inside the sun's disc (soft shadows), irradiance = transmittance ×
+  cos, with a shadow ray;
+* **sky**: one direction, chosen by one-sample MIS (balance heuristic, 50/50) between
+  importance sampling of the sky (`sky_dist.comp` builds a marginal/conditional CDF over
+  the sky-view LUT texels each frame, weight = luminance × solid angle; `sky_sample` /
+  `sky_pdf` in `sky.glsl`) and cosine sampling. Pure sky sampling leaves surfaces that face
+  away from the bright sky with mostly wasted samples. Estimator
+  `L·cos·V / (½p_sky + ½p_cos)`.
+
+Visibility uses **hardware ray tracing** (`VK_KHR_acceleration_structure` +
+`VK_KHR_ray_query`): every frame a BLAS is built straight from the frame's vertex buffer
+(world triangles, background and overlay excluded; prefer-fast-build) under a one-instance
+TLAS. Geometry is non-opaque, so `raytrace.glsl` alpha-tests cut-out and translucent
+polygons (fences cast fence shadows) and skips the shading triangle itself. Ray origins
+come from the exact view-ray/triangle-plane intersection, offset along the face normal.
+Translucent polygons (forward pass) get the sun with a shadow ray plus the sky irradiance
+(unshadowed; `sky_dist.comp` integrates it for up/down-facing surfaces). Devices without
+ray queries (MoltenVK today, or `GPL_NO_RT=1`) use shader variants built without `USE_RT`
+(`deferred.comp`/`forward.frag` compiled twice): the same lighting, no shadows. Light is
+direct only (no bounces), so occluded sky samples are black. With one sample per pixel and
+no accumulation or denoiser yet, the image is noisy in shade. Exposure default 10 for
+sky and surfaces alike (`VkrFrame.sky_exposure`, `GPLDRIVE_EXPOSURE`). Next: temporal
+accumulation + denoising, one bounce, materials beyond Lambert, albedo without the art's
+baked lighting. Debug view 7 shows the lighting on a grey albedo.
+
 **Changing the G-buffer:** the targets are listed once in `shaders/gbuffer_layout.h`
 (X-macro used by both `vkr.c` and the GLSL). The packing lives only in
 `shaders/gbuffer.glsl` (`gbuffer_store` / `gbuffer_load`), so edit the list, those two

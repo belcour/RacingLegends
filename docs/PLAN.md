@@ -58,7 +58,7 @@ Status: the player's car (Lotus) drives on Daytona with the original physics, co
 system, engine and gearbox (`gplsim serve`), shown and driven live in `gpldrive` (Vulkan front
 end, shared-memory link `src/sim/simlink.h`), with wheel and suspension animation. The
 renderer is deferred (visibility buffer → configurable G-buffer → shading) with a
-procedural atmosphere sky, the base for
+procedural atmosphere sky and ray-traced lighting (sun + sky, 1 spp), the base for
 PBR (`docs/MODERNIZATION.md` §3). Not yet: driver animation, HUD, sound, other cars, race
 logic, menus, PBR materials/lighting.
 

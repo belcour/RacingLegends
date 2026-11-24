@@ -37,6 +37,15 @@ SPV(fullscreen_vert_spv, fullscreen.vert)
 SPV(sky_comp_spv, sky.comp)
 #include "sky.comp.inc"
 ;
+SPV(sky_dist_comp_spv, sky_dist.comp)
+#include "sky_dist.comp.inc"
+;
+SPV(deferred_rt_comp_spv, deferred_rt.comp)
+#include "deferred_rt.comp.inc"
+;
+SPV(forward_rt_frag_spv, forward_rt.frag)
+#include "forward_rt.frag.inc"
+;
 SPV(composite_frag_spv, composite.frag)
 #include "composite.frag.inc"
 ;
@@ -64,15 +73,18 @@ enum {
     B_SCENE_TEX = 6,
     B_SKY = 7,       /* sky-view LUT, written by sky.comp */
     B_SKY_TEX = 8,   /* same, sampled */
-    B_SKY_STATE = 9, /* sun transmittance, zenith radiance (written by sky.comp) */
-    B_GBUFFER = 10,
+    B_SKY_STATE = 9, /* sun transmittance, zenith radiance, irradiance (sky passes) */
+    B_SKY_DIST = 10, /* sky importance sampling CDFs (sky_dist.comp) */
+    B_TLAS = 11,     /* ray tracing: the frame's top-level acceleration structure */
+    B_GBUFFER = 12,
     B_COUNT = B_GBUFFER + GBUFFER_COUNT
 };
 
 #define VIS_FORMAT VK_FORMAT_R32_UINT
 #define SCENE_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
-#define SKY_LUT_W 192
+#define SKY_LUT_W 192 /* SKY_W/SKY_H in shaders/sky.glsl */
 #define SKY_LUT_H 108
+#define SKY_DIST_SIZE ((4 + SKY_LUT_H + SKY_LUT_H * SKY_LUT_W) * sizeof(float))
 
 /* texture flags (shaders/common.glsl) */
 #define TEX_CUTOUT 1u
@@ -106,6 +118,7 @@ typedef struct FrameUBO {
     float bias[4];
     float sky[4];
     float ground_albedo[4];
+    uint32_t rt[4];
 } FrameUBO;
 
 typedef struct Frame {
@@ -115,6 +128,9 @@ typedef struct Frame {
     Buffer vbuf;
     Buffer ubo;
     VkDescriptorSet set;
+    /* ray tracing: rebuilt every frame over this frame's vertex buffer */
+    Buffer blas_buf, tlas_buf, scratch, instances;
+    VkAccelerationStructureKHR blas, tlas;
 } Frame;
 
 struct Vkr {
@@ -147,6 +163,7 @@ struct Vkr {
     Texture gbuffer[GBUFFER_COUNT];
     Texture sky_lut;   /* fixed size, shared by the frames (ordered by barriers) */
     Buffer sky_state;
+    Buffer sky_dist;
     bool sky_lut_ready;
 
     VkDescriptorSetLayout dsl;     /* set 0: bindless textures */
@@ -156,7 +173,18 @@ struct Vkr {
     VkDescriptorPool frame_pool;
     VkPipelineLayout layout;
     VkPipeline vis_pipeline, forward_pipeline, overlay_pipeline, composite_pipeline;
-    VkPipeline resolve_pipeline, deferred_pipeline, sky_pipeline;
+    VkPipeline resolve_pipeline, deferred_pipeline, sky_pipeline, sky_dist_pipeline;
+
+    /* hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) */
+    bool rt;
+    VkDeviceSize scratch_align;
+    PFN_vkGetAccelerationStructureBuildSizesKHR get_as_build_sizes;
+    PFN_vkCreateAccelerationStructureKHR create_as;
+    PFN_vkDestroyAccelerationStructureKHR destroy_as;
+    PFN_vkCmdBuildAccelerationStructuresKHR cmd_build_as;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR get_as_address;
+    PFN_vkGetBufferDeviceAddress get_buffer_address;
+    uint32_t frame_counter;
     VkSampler sampler;
     VkSampler point_sampler;
     VkSampler clamp_sampler;
@@ -201,7 +229,10 @@ static uint32_t find_memory(Vkr *r, uint32_t type_bits, VkMemoryPropertyFlags wa
     return UINT32_MAX;
 }
 
-static bool buffer_create(Vkr *r, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage)
+/* host_visible: mapped, coherent; otherwise device local. Buffers with
+ * SHADER_DEVICE_ADDRESS usage get device-address memory. */
+static bool buffer_create_ex(Vkr *r, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage,
+                             bool host_visible)
 {
     memset(b, 0, sizeof *b);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -210,16 +241,43 @@ static bool buffer_create(Vkr *r, Buffer *b, VkDeviceSize size, VkBufferUsageFla
     VK_CHECK(vkCreateBuffer(r->dev, &bi, NULL, &b->buf));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(r->dev, b->buf, &req);
+    VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                    .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                               .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &fi : NULL,
                                .allocationSize = req.size,
                                .memoryTypeIndex = find_memory(r, req.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+                                   host_visible ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
     VK_CHECK(vkAllocateMemory(r->dev, &ai, NULL, &b->mem));
     VK_CHECK(vkBindBufferMemory(r->dev, b->buf, b->mem, 0));
-    VK_CHECK(vkMapMemory(r->dev, b->mem, 0, size, 0, &b->mapped));
+    if (host_visible)
+        VK_CHECK(vkMapMemory(r->dev, b->mem, 0, size, 0, &b->mapped));
     b->size = size;
     return true;
+}
+
+static bool buffer_create(Vkr *r, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage)
+{
+    return buffer_create_ex(r, b, size, usage, true);
+}
+
+static VkDeviceAddress buffer_address(Vkr *r, const Buffer *b)
+{
+    VkBufferDeviceAddressInfo ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                                    .buffer = b->buf};
+    return r->get_buffer_address(r->dev, &ai);
+}
+
+/* the per-frame vertex buffer is also the ray tracing geometry */
+static VkBufferUsageFlags vbuf_usage(const Vkr *r)
+{
+    VkBufferUsageFlags u = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (r->rt)
+        u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    return u;
 }
 
 static void buffer_destroy(Vkr *r, Buffer *b)
@@ -397,11 +455,72 @@ static bool create_device(Vkr *r)
     VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                    .pNext = &f12};
     f.features.samplerAnisotropy = VK_TRUE;
-    const char *ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+
+    /* hardware ray tracing, if the device has it (GPL_NO_RT=1 turns it off) */
+    static const char *rt_ext[] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                                   VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                                   VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+    uint32_t next = 0, found = 0;
+    vkEnumerateDeviceExtensionProperties(r->phys, NULL, &next, NULL);
+    VkExtensionProperties *eprops = malloc(sizeof *eprops * (next ? next : 1));
+    vkEnumerateDeviceExtensionProperties(r->phys, NULL, &next, eprops);
+    for (uint32_t i = 0; i < next; i++)
+        for (int k = 0; k < 3; k++)
+            if (!strcmp(eprops[i].extensionName, rt_ext[k]))
+                found |= 1u << k;
+    free(eprops);
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rqf = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .pNext = &asf};
+    VkPhysicalDeviceVulkan12Features q12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &rqf};
+    VkPhysicalDeviceFeatures2 qf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                    .pNext = &q12};
+    vkGetPhysicalDeviceFeatures2(r->phys, &qf);
+    const char *no_rt = getenv("GPL_NO_RT");
+    r->rt = found == 7u && asf.accelerationStructure && rqf.rayQuery && q12.bufferDeviceAddress &&
+            !(no_rt && atoi(no_rt));
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .accelerationStructure = VK_TRUE};
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .pNext = &as_on,
+        .rayQuery = VK_TRUE};
+    const char *ext[4] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    uint32_t n_ext = 1;
+    if (r->rt) {
+        f13.pNext = &rq_on;
+        f12.bufferDeviceAddress = VK_TRUE;
+        for (int k = 0; k < 3; k++)
+            ext[n_ext++] = rt_ext[k];
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR asp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                          .pNext = &asp};
+        vkGetPhysicalDeviceProperties2(r->phys, &p2);
+        r->scratch_align = asp.minAccelerationStructureScratchOffsetAlignment;
+        if (r->scratch_align == 0)
+            r->scratch_align = 256;
+    }
+    fprintf(stderr, "vulkan: hardware ray tracing %s\n", r->rt ? "on" : "not available");
     VkDeviceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f,
                              .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
-                             .enabledExtensionCount = 1, .ppEnabledExtensionNames = ext};
+                             .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VK_CHECK(vkCreateDevice(r->phys, &ci, NULL, &r->dev));
+    if (r->rt) {
+#define LOAD(field, name) r->field = (void *)vkGetDeviceProcAddr(r->dev, name)
+        LOAD(get_as_build_sizes, "vkGetAccelerationStructureBuildSizesKHR");
+        LOAD(create_as, "vkCreateAccelerationStructureKHR");
+        LOAD(destroy_as, "vkDestroyAccelerationStructureKHR");
+        LOAD(cmd_build_as, "vkCmdBuildAccelerationStructuresKHR");
+        LOAD(get_as_address, "vkGetAccelerationStructureDeviceAddressKHR");
+        LOAD(get_buffer_address, "vkGetBufferDeviceAddress");
+#undef LOAD
+        if (!r->get_as_build_sizes || !r->create_as || !r->destroy_as || !r->cmd_build_as ||
+            !r->get_as_address || !r->get_buffer_address)
+            r->rt = false;
+    }
     vkGetDeviceQueue(r->dev, r->qfamily, 0, &r->queue);
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -570,27 +689,33 @@ static bool create_layouts(Vkr *r)
     VkShaderStageFlags all = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
                              VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutBinding fb[B_COUNT];
+    uint32_t nfb = 0;
     for (int i = 0; i < B_COUNT; i++) {
         VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        if (i == B_VERTICES || i == B_TEXFLAGS || i == B_SKY_STATE)
+        if (i == B_TLAS) {
+            if (!r->rt)
+                continue; /* the shader variants without ray tracing don't use it */
+            t = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        } else if (i == B_VERTICES || i == B_TEXFLAGS || i == B_SKY_STATE || i == B_SKY_DIST)
             t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (i == B_FRAME)
             t = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         else if (i == B_DEPTH || i == B_SCENE_TEX || i == B_SKY_TEX)
             t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        fb[i] = (VkDescriptorSetLayoutBinding){.binding = (uint32_t)i, .descriptorType = t,
-                                               .descriptorCount = 1, .stageFlags = all};
+        fb[nfb++] = (VkDescriptorSetLayoutBinding){.binding = (uint32_t)i, .descriptorType = t,
+                                                   .descriptorCount = 1, .stageFlags = all};
     }
     VkDescriptorSetLayoutCreateInfo fli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                           .bindingCount = B_COUNT, .pBindings = fb};
+                                           .bindingCount = nfb, .pBindings = fb};
     VK_CHECK(vkCreateDescriptorSetLayout(r->dev, &fli, NULL, &r->frame_dsl));
-    VkDescriptorPoolSize fps[4] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * FRAMES_IN_FLIGHT},
+    VkDescriptorPoolSize fps[5] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * FRAMES_IN_FLIGHT},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES_IN_FLIGHT},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * FRAMES_IN_FLIGHT},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (3 + GBUFFER_COUNT) * FRAMES_IN_FLIGHT}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (3 + GBUFFER_COUNT) * FRAMES_IN_FLIGHT},
+        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, FRAMES_IN_FLIGHT}};
     VkDescriptorPoolCreateInfo fpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                      .maxSets = FRAMES_IN_FLIGHT, .poolSizeCount = 4,
+                                      .maxSets = FRAMES_IN_FLIGHT, .poolSizeCount = r->rt ? 5 : 4,
                                       .pPoolSizes = fps};
     VK_CHECK(vkCreateDescriptorPool(r->dev, &fpi, NULL, &r->frame_pool));
 
@@ -739,6 +864,10 @@ static bool create_pipelines(Vkr *r)
     GfxDesc fwd = {geom_vert_spv, forward_frag_spv, sizeof geom_vert_spv, sizeof forward_frag_spv,
                    SCENE_FORMAT, r->depth_format, true, true};
     GfxDesc ovl = fwd;
+    if (r->rt) {
+        fwd.fs = forward_rt_frag_spv;
+        fwd.fs_size = sizeof forward_rt_frag_spv;
+    }
     ovl.color = r->swap_format;
     ovl.depth = VK_FORMAT_UNDEFINED;
     GfxDesc comp = {fullscreen_vert_spv, composite_frag_spv, sizeof fullscreen_vert_spv,
@@ -748,8 +877,12 @@ static bool create_pipelines(Vkr *r)
            graphics_pipeline(r, &ovl, &r->overlay_pipeline) &&
            graphics_pipeline(r, &comp, &r->composite_pipeline) &&
            compute_pipeline(r, resolve_comp_spv, sizeof resolve_comp_spv, &r->resolve_pipeline) &&
-           compute_pipeline(r, deferred_comp_spv, sizeof deferred_comp_spv, &r->deferred_pipeline) &&
-           compute_pipeline(r, sky_comp_spv, sizeof sky_comp_spv, &r->sky_pipeline);
+           (r->rt ? compute_pipeline(r, deferred_rt_comp_spv, sizeof deferred_rt_comp_spv,
+                                     &r->deferred_pipeline)
+                  : compute_pipeline(r, deferred_comp_spv, sizeof deferred_comp_spv,
+                                     &r->deferred_pipeline)) &&
+           compute_pipeline(r, sky_comp_spv, sizeof sky_comp_spv, &r->sky_pipeline) &&
+           compute_pipeline(r, sky_dist_comp_spv, sizeof sky_dist_comp_spv, &r->sky_dist_pipeline);
 }
 
 /* Point the frame's descriptor set at its buffers and the current render targets. */
@@ -759,6 +892,10 @@ static void write_frame_set(Vkr *r, Frame *f)
                                       {r->texflags.buf, 0, VK_WHOLE_SIZE},
                                       {f->ubo.buf, 0, VK_WHOLE_SIZE}};
     VkDescriptorBufferInfo sky_buf = {r->sky_state.buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo dist_buf = {r->sky_dist.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSetAccelerationStructureKHR as_info = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+        .accelerationStructureCount = 1, .pAccelerationStructures = &f->tlas};
     VkDescriptorImageInfo imgs[B_COUNT];
     VkWriteDescriptorSet w[B_COUNT];
     int n = 0;
@@ -769,9 +906,14 @@ static void write_frame_set(Vkr *r, Frame *f)
             wr.descriptorType = i == B_FRAME ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                                              : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             wr.pBufferInfo = &bufs[i];
-        } else if (i == B_SKY_STATE) {
+        } else if (i == B_SKY_STATE || i == B_SKY_DIST) {
             wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            wr.pBufferInfo = &sky_buf;
+            wr.pBufferInfo = i == B_SKY_STATE ? &sky_buf : &dist_buf;
+        } else if (i == B_TLAS) {
+            if (!r->rt || !f->tlas)
+                continue;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            wr.pNext = &as_info;
         } else {
             VkDescriptorImageInfo *ii = &imgs[i];
             *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
@@ -808,6 +950,160 @@ static void write_frame_set(Vkr *r, Frame *f)
     vkUpdateDescriptorSets(r->dev, (uint32_t)n, w, 0, NULL);
 }
 
+/* ---- ray tracing ---------------------------------------------------------------------- */
+
+static void destroy_as(Vkr *r, VkAccelerationStructureKHR *as, Buffer *buf)
+{
+    if (*as)
+        r->destroy_as(r->dev, *as, NULL);
+    *as = VK_NULL_HANDLE;
+    buffer_destroy(r, buf);
+}
+
+static bool create_as(Vkr *r, VkAccelerationStructureKHR *as, Buffer *buf, VkDeviceSize size,
+                      VkAccelerationStructureTypeKHR type)
+{
+    if (!buffer_create_ex(r, buf, size,
+                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          false))
+        return false;
+    VkAccelerationStructureCreateInfoKHR ci = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, .buffer = buf->buf,
+        .size = size, .type = type};
+    VK_CHECK(r->create_as(r->dev, &ci, NULL, as));
+    return true;
+}
+
+static VkAccelerationStructureGeometryKHR tlas_geometry(Vkr *r, Frame *f)
+{
+    return (VkAccelerationStructureGeometryKHR){
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+        .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        .geometry.instances = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+            .data.deviceAddress = f->instances.buf ? buffer_address(r, &f->instances) : 0}};
+}
+
+/* The TLAS holds one instance (the frame's BLAS), so its size never changes. */
+static bool create_tlas(Vkr *r, Frame *f)
+{
+    if (!buffer_create_ex(r, &f->instances, sizeof(VkAccelerationStructureInstanceKHR),
+                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          true))
+        return false;
+    VkAccelerationStructureGeometryKHR g = tlas_geometry(r, f);
+    VkAccelerationStructureBuildGeometryInfoKHR bi = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, .geometryCount = 1,
+        .pGeometries = &g};
+    uint32_t one = 1;
+    VkAccelerationStructureBuildSizesInfoKHR sz = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    r->get_as_build_sizes(r->dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &one, &sz);
+    return create_as(r, &f->tlas, &f->tlas_buf, sz.accelerationStructureSize,
+                     VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+}
+
+static void as_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst)
+{
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                           .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                           .dstStageMask = dst_stage, .dstAccessMask = dst};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                           .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cmd, &di);
+}
+
+/* Record the BLAS (world triangles first_vertex.., straight from the vertex buffer) and
+ * TLAS builds. Polygons are non-opaque so the shaders can alpha-test cut-outs. */
+static bool build_accel(Vkr *r, Frame *f, VkCommandBuffer cmd, uint32_t first_vertex,
+                        uint32_t nverts)
+{
+    uint32_t prims = nverts / 3;
+    if (!r->rt || prims == 0)
+        return false;
+    VkAccelerationStructureGeometryKHR g = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+        .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        .flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR,
+        .geometry.triangles = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+            .vertexData.deviceAddress = buffer_address(r, &f->vbuf),
+            .vertexStride = sizeof(DrawVertex), .maxVertex = first_vertex + nverts - 1,
+            .indexType = VK_INDEX_TYPE_NONE_KHR}};
+    VkAccelerationStructureBuildGeometryInfoKHR bi = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+        .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, .geometryCount = 1,
+        .pGeometries = &g};
+    VkAccelerationStructureBuildSizesInfoKHR sz = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    r->get_as_build_sizes(r->dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &prims, &sz);
+    if (f->blas_buf.size < sz.accelerationStructureSize) {
+        destroy_as(r, &f->blas, &f->blas_buf);
+        if (!create_as(r, &f->blas, &f->blas_buf, sz.accelerationStructureSize * 3 / 2,
+                       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR))
+            return false;
+    }
+    VkAccelerationStructureGeometryKHR tg = tlas_geometry(r, f);
+    VkAccelerationStructureBuildGeometryInfoKHR tbi = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, .geometryCount = 1,
+        .pGeometries = &tg, .dstAccelerationStructure = f->tlas};
+    uint32_t one = 1;
+    VkAccelerationStructureBuildSizesInfoKHR tsz = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    r->get_as_build_sizes(r->dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tbi, &one, &tsz);
+
+    VkDeviceSize a = r->scratch_align;
+    VkDeviceSize blas_scratch = (sz.buildScratchSize + a - 1) / a * a;
+    VkDeviceSize need = blas_scratch + tsz.buildScratchSize + a;
+    if (f->scratch.size < need) {
+        buffer_destroy(r, &f->scratch);
+        if (!buffer_create_ex(r, &f->scratch, need * 3 / 2,
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                              false))
+            return false;
+    }
+    VkDeviceAddress scratch = (buffer_address(r, &f->scratch) + a - 1) / a * a;
+
+    bi.dstAccelerationStructure = f->blas;
+    bi.scratchData.deviceAddress = scratch;
+    VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = prims,
+                                                      .firstVertex = first_vertex};
+    const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
+    r->cmd_build_as(cmd, 1, &bi, &ranges);
+    as_barrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+               VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+
+    VkAccelerationStructureDeviceAddressInfoKHR dai = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        .accelerationStructure = f->blas};
+    VkAccelerationStructureInstanceKHR inst = {
+        .transform.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}},
+        .mask = 0xff,
+        .accelerationStructureReference = r->get_as_address(r->dev, &dai)};
+    memcpy(f->instances.mapped, &inst, sizeof inst);
+    tbi.scratchData.deviceAddress = scratch + blas_scratch;
+    VkAccelerationStructureBuildRangeInfoKHR trange = {.primitiveCount = 1};
+    const VkAccelerationStructureBuildRangeInfoKHR *tranges = &trange;
+    r->cmd_build_as(cmd, 1, &tbi, &tranges);
+    as_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    return true;
+}
+
 static bool create_frames(Vkr *r)
 {
     for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
@@ -822,8 +1118,8 @@ static bool create_frames(Vkr *r)
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
                                 .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         VK_CHECK(vkCreateFence(r->dev, &fi, NULL, &f->fence));
-        if (!buffer_create(r, &f->vbuf, 4u << 20,
-                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        if (!buffer_create_ex(r, &f->vbuf, 4u << 20, vbuf_usage(r), true) ||
+            (r->rt && !create_tlas(r, f)) ||
             !buffer_create(r, &f->ubo, sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))
             return false;
         VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -943,6 +1239,7 @@ static bool init(Vkr *r, bool validation)
         !buffer_create(r, &r->texflags, MAX_TEXTURES * sizeof(uint32_t),
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !buffer_create(r, &r->sky_state, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !buffer_create_ex(r, &r->sky_dist, SKY_DIST_SIZE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false) ||
         !image_create(r, &r->sky_lut, SKY_LUT_W, SKY_LUT_H, 1, SCENE_FORMAT,
                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                       VK_IMAGE_ASPECT_COLOR_BIT) ||
@@ -976,6 +1273,12 @@ void vkr_destroy(Vkr *r)
             Frame *f = &r->frames[i];
             buffer_destroy(r, &f->vbuf);
             buffer_destroy(r, &f->ubo);
+            if (r->rt) {
+                destroy_as(r, &f->blas, &f->blas_buf);
+                destroy_as(r, &f->tlas, &f->tlas_buf);
+                buffer_destroy(r, &f->scratch);
+                buffer_destroy(r, &f->instances);
+            }
             if (f->acquired)
                 vkDestroySemaphore(r->dev, f->acquired, NULL);
             if (f->fence)
@@ -985,13 +1288,14 @@ void vkr_destroy(Vkr *r)
             image_destroy(r, &r->textures[i]);
         buffer_destroy(r, &r->texflags);
         buffer_destroy(r, &r->sky_state);
+        buffer_destroy(r, &r->sky_dist);
         image_destroy(r, &r->sky_lut);
         destroy_swapchain(r);
         if (r->swapchain)
             vkDestroySwapchainKHR(r->dev, r->swapchain, NULL);
         VkPipeline pipes[] = {r->vis_pipeline, r->forward_pipeline, r->overlay_pipeline,
                               r->composite_pipeline, r->resolve_pipeline, r->deferred_pipeline,
-                              r->sky_pipeline};
+                              r->sky_pipeline, r->sky_dist_pipeline};
         for (size_t i = 0; i < sizeof pipes / sizeof *pipes; i++)
             if (pipes[i])
                 vkDestroyPipeline(r->dev, pipes[i], NULL);
@@ -1089,14 +1393,14 @@ static void fill_ubo(Vkr *r, const VkrFrame *fr, uint32_t count, FrameUBO *u)
         u->ambient[i] = sun_default ? 0.35f : fr->ambient[i];
     }
     u->options[0] = (uint32_t)fr->debug_view;
-    u->options[1] = fr->pbr_preview ? 1u : 0u;
+    u->options[1] = fr->lighting ? 1u : 0u;
     u->options[2] = fr->background_count < count ? fr->background_count : count;
     u->options[3] = fr->depth_test ? 0u : 1u;
     u->bias[0] = (float)fr->background_count;
     u->bias[1] = (float)(fr->overlay_start ? fr->overlay_start : count);
     u->bias[2] = fr->order_bias;
     u->sky[0] = fr->procedural_sky ? 1.0f : 0.0f;
-    u->sky[1] = fr->sky_exposure > 0.0f ? fr->sky_exposure : 30.0f;
+    u->sky[1] = fr->sky_exposure > 0.0f ? fr->sky_exposure : 10.0f;
     u->sky[2] = fr->cloud_cover;
     u->sky[3] = fr->time;
     bool ground_default = fr->ground_albedo[0] == 0.0f && fr->ground_albedo[1] == 0.0f &&
@@ -1155,15 +1459,12 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
         while (size < need)
             size *= 2;
         buffer_destroy(r, &f->vbuf);
-        if (!buffer_create(r, &f->vbuf, size,
-                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        if (!buffer_create_ex(r, &f->vbuf, size, vbuf_usage(r), true))
             return false;
         write_frame_set(r, f);
     }
     if (count)
         memcpy(f->vbuf.mapped, verts, (size_t)need);
-    fill_ubo(r, fr, count, f->ubo.mapped);
-
     uint32_t bg = fr->background_count < count ? fr->background_count : count;
     uint32_t end = fr->overlay_start && fr->overlay_start < count ? fr->overlay_start : count;
     if (end < bg)
@@ -1187,17 +1488,32 @@ bool vkr_draw(Vkr *r, const VkrFrame *fr, const DrawVertex *verts, uint32_t coun
                   r->sky_lut_ready ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_GENERAL);
     r->sky_lut_ready = true;
-    if (fr->procedural_sky) {
+    VkMemoryBarrier2 smb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
+    VkDependencyInfo sdi = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                            .memoryBarrierCount = 1, .pMemoryBarriers = &smb};
+    if (fr->procedural_sky || fr->lighting) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->sky_pipeline);
         vkCmdDispatch(cmd, (SKY_LUT_W + 7) / 8, (SKY_LUT_H + 7) / 8, 1);
-        VkMemoryBarrier2 smb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
-        VkDependencyInfo sdi = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                .memoryBarrierCount = 1, .pMemoryBarriers = &smb};
         vkCmdPipelineBarrier2(cmd, &sdi);
+    }
+    if (fr->lighting) { /* importance sampling CDFs + irradiance from the new LUT */
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->sky_dist_pipeline);
+        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdPipelineBarrier2(cmd, &sdi);
+    }
+
+    /* ray tracing: acceleration structures over this frame's world triangles */
+    bool tlas_valid = fr->lighting && build_accel(r, f, cmd, bg, end - bg);
+    fill_ubo(r, fr, count, f->ubo.mapped);
+    {
+        FrameUBO *u = f->ubo.mapped;
+        u->rt[0] = r->frame_counter++;
+        u->rt[1] = tlas_valid ? 1u : 0u;
+        u->rt[2] = bg / 3;
     }
 
     /* 1. visibility buffer: triangle ids + depth */

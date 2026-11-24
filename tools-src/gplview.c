@@ -5,10 +5,13 @@
  *   options: --pos X Y Z  --look YAW PITCH (degrees)  --frames N  --capture out.png
  *            --validation  --depth  --classic-sky (the track's sky/horizon objects)
  *            --sun AZIMUTH ELEVATION (degrees)  --clouds COVER (0..1)
+ *            --lighting (ray-traced Lambertian lighting, implies the depth test)
+ *            --view N (debug view)
  *
  * Controls: right mouse drag = look, WASD = move, Q/E = down/up, Shift = fast,
  *           Z = toggle depth buffer, F = fog, L = LOD on/off, C = car/cockpit model,
- *           K = procedural / classic sky, P = screenshot, Esc = quit.
+ *           K = procedural / classic sky, R = lighting, G = debug view, P = screenshot,
+ *           Esc = quit.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +118,8 @@ int main(int argc, char **argv)
 {
     const char *root = ".", *track = NULL, *car = NULL, *carset = "cars67", *capture = NULL;
     bool validation = false, depth = false, have_pos = false, have_look = false;
-    bool classic_sky = false;
+    bool classic_sky = false, lighting = false;
+    int debug_view = 0;
     float sun_az = 140.0f, sun_el = 55.0f, clouds = 0.45f;
     float pos[3] = {0}, look[2] = {0};
     int frames = 0;
@@ -129,6 +133,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--validation")) validation = true;
         else if (!strcmp(argv[i], "--depth")) depth = true;
         else if (!strcmp(argv[i], "--classic-sky")) classic_sky = true;
+        else if (!strcmp(argv[i], "--lighting")) lighting = true;
+        else if (!strcmp(argv[i], "--view") && i + 1 < argc) debug_view = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--clouds") && i + 1 < argc) clouds = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--sun") && i + 2 < argc) {
             sun_az = (float)atof(argv[++i]);
@@ -144,7 +150,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "usage: gplview [--root DIR] --track NAME | --car NAME [--carset S]\n"
                             "       [--pos X Y Z] [--look YAW PITCH] [--frames N] [--capture F]\n"
                             "       [--depth] [--classic-sky] [--sun AZ EL] [--clouds C]\n"
-                            "       [--validation]\n");
+                            "       [--lighting] [--view N] [--validation]\n");
             return 2;
         }
     }
@@ -247,6 +253,8 @@ int main(int argc, char **argv)
                 if (e.key.key == SDLK_P) shot = true;
                 if (e.key.key == SDLK_C) cockpit = !cockpit;
                 if (e.key.key == SDLK_K) classic_sky = !classic_sky;
+                if (e.key.key == SDLK_R) lighting = !lighting;
+                if (e.key.key == SDLK_G) debug_view = (debug_view + 1) % 8;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (e.button.button == SDL_BUTTON_RIGHT) {
@@ -291,6 +299,7 @@ int main(int argc, char **argv)
         Uint64 t_build = SDL_GetPerformanceCounter();
         ctx.camera = cam;
         ctx.lod_scale = lod ? 1.0f : 0.0f;
+        ctx.unlit = lighting;
         drawlist_reset(&dl);
         if ((sky || horiz) && classic_sky) {
             /* Background objects follow the camera, drawn first (0 = painter's back). */
@@ -321,10 +330,14 @@ int main(int argc, char **argv)
         fr.viewproj = m4_mul(proj, view);
         fr.camera = cam;
         fr.clear[0] = 0.55f; fr.clear[1] = 0.70f; fr.clear[2] = 0.90f;
-        fr.depth_test = depth;
+        /* lighting needs the outermost surface per pixel: in painter's order an overdrawn
+         * lower surface would be shadowed by the one it hides */
+        fr.depth_test = depth || lighting;
         fr.background_count = background_count;
         fr.fog = fog;
         fr.procedural_sky = track && !classic_sky;
+        fr.lighting = lighting;
+        fr.debug_view = debug_view;
         fr.cloud_cover = clouds;
         float az = sun_az * (float)M_PI / 180.0f, el = sun_el * (float)M_PI / 180.0f;
         fr.sun_dir = v3(cosf(az) * cosf(el), sinf(az) * cosf(el), sinf(el));

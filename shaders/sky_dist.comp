@@ -1,0 +1,54 @@
+#version 450
+/* Importance sampling distribution of the sky-view LUT (see sky.glsl: sky_sample), and the
+ * sky irradiance on upward / downward surfaces. One workgroup, one thread per LUT row. */
+#include "common.glsl"
+#define SKY_STATE_WRITE
+#define SKY_DIST_WRITE
+#include "sky.glsl"
+
+layout(local_size_x = 128) in;
+
+shared float row_weight[SKY_H];
+shared vec3 row_up[SKY_H], row_down[SKY_H];
+
+void main()
+{
+    int row = int(gl_LocalInvocationID.x);
+    if (row < SKY_H) {
+        float d_omega = sky_texel_solid_angle(row);
+        float e = sky_lut_elev((float(row) + 0.5) / float(SKY_H));
+        float acc = 0.0;
+        vec3 sum = vec3(0.0);
+        int base = row * SKY_W;
+        for (int c = 0; c < SKY_W; c++) {
+            vec3 L = texelFetch(sky_lut, ivec2(c, row), 0).rgb;
+            sum += L;
+            acc += (dot(L, vec3(0.2126, 0.7152, 0.0722)) + 1e-7) * d_omega;
+            sky_dist.cond[base + c] = acc;
+        }
+        for (int c = 0; c < SKY_W; c++)
+            sky_dist.cond[base + c] /= acc;
+        sky_dist.cond[base + SKY_W - 1] = 1.0;
+        row_weight[row] = acc;
+        /* both mirrored halves: 2 x solid angle */
+        row_up[row] = sum * max(sin(e), 0.0) * 2.0 * d_omega;
+        row_down[row] = sum * max(-sin(e), 0.0) * 2.0 * d_omega;
+    }
+    barrier();
+    if (row == 0) {
+        float acc = 0.0;
+        vec3 up = vec3(0.0), down = vec3(0.0);
+        for (int r = 0; r < SKY_H; r++) {
+            acc += row_weight[r];
+            sky_dist.marg[r] = acc;
+            up += row_up[r];
+            down += row_down[r];
+        }
+        for (int r = 0; r < SKY_H; r++)
+            sky_dist.marg[r] /= acc;
+        sky_dist.marg[SKY_H - 1] = 1.0;
+        sky_dist.total = acc;
+        sky_state.irradiance_up = vec4(up, 1.0);
+        sky_state.irradiance_down = vec4(down, 1.0);
+    }
+}

@@ -176,8 +176,14 @@ static void emit_poly(Walker *w, uint32_t color, int n, const uint8_t *uvs, cons
         d->uv[0] = uvs ? rd_f32(uvs + 8 * i) : 0.0f;
         d->uv[1] = uvs ? rd_f32(uvs + 8 * i + 4) : 0.0f;
         uint32_t c = base;
-        if (norms)
-            c = modulate(c, light_normal(w, rd_u32(norms + 4 * i)));
+        d->normal = 0;
+        if (norms) {
+            uint32_t ni = rd_u32(norms + 4 * i);
+            if (ni < (uint32_t)w->obj->nnorms)
+                d->normal = drawvertex_pack_normal(v3_norm(xf_rotate(&w->xf, w->obj->norms[ni])));
+            if (!w->ctx->unlit)
+                c = modulate(c, light_normal(w, ni));
+        }
         if (rgba)
             c = modulate(c, bgra_to_rgba(rd_u32(rgba + 4 * i)));
         d->color = c;

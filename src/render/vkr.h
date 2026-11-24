@@ -34,8 +34,11 @@ typedef struct VkrFrame {
     const char *capture_path;  /* if set, save this frame as PNG */
     /* deferred shading */
     int debug_view;            /* 0 final, 1 albedo, 2 normal, 3 material, 4 depth,
-                                  5 triangle ids, 6 shading model */
-    bool pbr_preview;          /* light the unlit (original) surfaces with the PBR model */
+                                  5 triangle ids, 6 shading model, 7 lighting on grey */
+    bool lighting;             /* light the surfaces (Lambertian, sun + sky, ray-traced
+                                  shadows when the device supports ray queries); the
+                                  original look otherwise. Draw lists should then come from
+                                  objdraw with DrawContext.unlit set. */
     Vec3 sun_dir;              /* towards the sun; zero = default */
     float sun_color[3];        /* radiance; all zero = default */
     float ambient[3];

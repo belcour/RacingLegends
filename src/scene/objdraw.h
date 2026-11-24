@@ -15,7 +15,19 @@ typedef struct DrawVertex {
     float uv[2];
     uint32_t color; /* RGBA8 (r in the low byte) */
     uint32_t tex;   /* texture id, 0 = untextured (white) */
+    uint32_t normal; /* world normal, snorm 10:10:10 in bits 0..29, bit 30 set if present
+                        (0 = none: the renderer uses the face normal) */
 } DrawVertex;
+
+/* Pack a unit vector into DrawVertex.normal. */
+static inline uint32_t drawvertex_pack_normal(Vec3 n)
+{
+    int x = (int)(n.x * 511.0f + (n.x < 0 ? -0.5f : 0.5f));
+    int y = (int)(n.y * 511.0f + (n.y < 0 ? -0.5f : 0.5f));
+    int z = (int)(n.z * 511.0f + (n.z < 0 ? -0.5f : 0.5f));
+    return ((uint32_t)x & 1023u) | (((uint32_t)y & 1023u) << 10) | (((uint32_t)z & 1023u) << 20) |
+           (1u << 30);
+}
 
 typedef struct DrawList {
     DrawVertex *v; /* triangle list, 3 vertices per triangle, in draw order */
@@ -45,6 +57,8 @@ typedef struct DrawContext {
     float time;       /* seconds, drives animated switches */
     float lod_scale;  /* multiplies distances for LOD switches (1 = original) */
     Vec3 light_dir;   /* world space, normalised, towards the light */
+    bool unlit;       /* no per-vertex lighting from normals: base colours for the renderer's
+                         own lighting (normals are emitted either way) */
     uint32_t vars[1024];
     const NodeOverride *overrides;
     int noverrides;

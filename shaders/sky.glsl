@@ -25,7 +25,27 @@ layout(set = 1, binding = 8) uniform sampler2D sky_lut;
 layout(set = 1, binding = 9, std430) SKY_STATE_ACCESS buffer SkyState {
     vec4 sun_transmittance; /* sun colour seen from the camera (rgb) */
     vec4 zenith;            /* sky radiance straight up, for ambient light */
+    vec4 irradiance_up;     /* sky irradiance on an upward surface (sky_dist.comp) */
+    vec4 irradiance_down;   /* ... on a downward one (the ground below the horizon) */
 } sky_state;
+
+/* Sky-view LUT size (SKY_LUT_W/H in src/render/vkr.c) */
+#define SKY_W 192
+#define SKY_H 108
+
+/* Importance sampling distribution over the LUT texels (sky_dist.comp): weight = luminance
+ * x solid angle; marginal CDF over rows, conditional CDF within each row. */
+#ifndef SKY_DIST_WRITE
+#define SKY_DIST_ACCESS readonly
+#else
+#define SKY_DIST_ACCESS
+#endif
+layout(set = 1, binding = 10, std430) SKY_DIST_ACCESS buffer SkyDist {
+    float total;
+    float pad0, pad1, pad2;
+    float marg[SKY_H];
+    float cond[SKY_H * SKY_W];
+} sky_dist;
 
 bool sky_enabled() { return frame.sky.x > 0.5; }
 
@@ -59,8 +79,11 @@ void medium(float h, out vec3 extinct, out vec3 ray_scat, out float mie_scat)
 
 vec3 transmittance_to_sun(vec3 p, vec3 sun)
 {
-    if (ray_sphere(p, sun, R_GROUND, false) > 0.0)
-        return vec3(0.0); /* behind the planet */
+    /* behind the planet: the sun below this point's horizon (an intersection test misfires
+     * for points on the ground at float precision) */
+    float r = length(p), mu = dot(p, sun) / r;
+    if (mu < -sqrt(max(1.0 - (R_GROUND / r) * (R_GROUND / r), 0.0)))
+        return vec3(0.0);
     float t_max = ray_sphere(p, sun, R_TOP, true);
     const int N = 10;
     vec3 od = vec3(0.0);
@@ -137,19 +160,79 @@ vec2 sky_lut_uv(vec3 d)
     return vec2(u, v);
 }
 
+/* elevation of LUT coordinate v (inverse of the mapping in sky_lut_uv) */
+float sky_lut_elev(float v)
+{
+    float h = sky_altitude();
+    float horizon = -acos(clamp(R_GROUND / (R_GROUND + h), 0.0, 1.0));
+    if (v >= 0.5) {
+        float k = (v - 0.5) * 2.0;
+        return horizon + k * k * (0.5 * SKY_PI - horizon);
+    }
+    float k = (0.5 - v) * 2.0;
+    return horizon - k * k * (horizon + 0.5 * SKY_PI);
+}
+
+/* solid angle of one LUT texel in row `row` (one azimuth half: each texel stands for two
+ * mirrored directions, left and right of the sun) */
+float sky_texel_solid_angle(int row)
+{
+    float e0 = sky_lut_elev(float(row) / float(SKY_H)), e1 = sky_lut_elev(float(row + 1) / float(SKY_H));
+    return abs(sin(e1) - sin(e0)) * SKY_PI / float(SKY_W);
+}
+
+/* Draw a sky direction with probability proportional to the LUT radiance (three uniform
+ * numbers); returns the direction and its solid-angle pdf. */
+vec3 sky_sample(vec3 u, out float pdf)
+{
+    int lo = 0, hi = SKY_H - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (sky_dist.marg[mid] > u.x) hi = mid; else lo = mid + 1;
+    }
+    int row = lo;
+    float m0 = row > 0 ? sky_dist.marg[row - 1] : 0.0, pr = sky_dist.marg[row] - m0;
+    int base = row * SKY_W;
+    lo = 0;
+    hi = SKY_W - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (sky_dist.cond[base + mid] > u.y) hi = mid; else lo = mid + 1;
+    }
+    int col = lo;
+    float c0 = col > 0 ? sky_dist.cond[base + col - 1] : 0.0, pc = sky_dist.cond[base + col] - c0;
+    /* reuse the leftover of the random numbers for the position inside the texel */
+    float fv = clamp((u.x - m0) / max(pr, 1e-12), 0.0, 1.0);
+    float fu = clamp((u.y - c0) / max(pc, 1e-12), 0.0, 1.0);
+    float e0 = sky_lut_elev(float(row) / float(SKY_H)), e1 = sky_lut_elev(float(row + 1) / float(SKY_H));
+    float sin_e = mix(sin(e0), sin(e1), fv); /* uniform in solid angle */
+    float cos_e = sqrt(max(1.0 - sin_e * sin_e, 0.0));
+    float az = (float(col) + fu) / float(SKY_W) * SKY_PI;
+    if (u.z < 0.5)
+        az = -az; /* mirrored half */
+    vec3 s = sky_sun_dir();
+    float sun_az = atan(s.y, s.x + 1e-9);
+    float a = sun_az + az;
+    pdf = pr * pc / (2.0 * sky_texel_solid_angle(row));
+    return vec3(cos_e * cos(a), cos_e * sin(a), sin_e);
+}
+
+/* solid-angle pdf of sky_sample() for direction d */
+float sky_pdf(vec3 d)
+{
+    vec2 uv = sky_lut_uv(d);
+    int row = clamp(int(uv.y * float(SKY_H)), 0, SKY_H - 1);
+    int col = clamp(int(uv.x * float(SKY_W)), 0, SKY_W - 1);
+    float pr = sky_dist.marg[row] - (row > 0 ? sky_dist.marg[row - 1] : 0.0);
+    int base = row * SKY_W;
+    float pc = sky_dist.cond[base + col] - (col > 0 ? sky_dist.cond[base + col - 1] : 0.0);
+    return pr * pc / (2.0 * sky_texel_solid_angle(row));
+}
+
 vec3 sky_lut_dir(vec2 uv, out vec3 sun_local)
 {
     vec3 s = sky_sun_dir();
-    float h = sky_altitude();
-    float horizon = -acos(clamp(R_GROUND / (R_GROUND + h), 0.0, 1.0));
-    float elev;
-    if (uv.y >= 0.5) {
-        float k = (uv.y - 0.5) * 2.0;
-        elev = horizon + k * k * (0.5 * SKY_PI - horizon);
-    } else {
-        float k = (0.5 - uv.y) * 2.0;
-        elev = horizon - k * k * (horizon + 0.5 * SKY_PI);
-    }
+    float elev = sky_lut_elev(uv.y);
     float az = uv.x * SKY_PI;
     float se = s.z;
     sun_local = vec3(sqrt(max(1.0 - se * se, 0.0)), 0.0, se);

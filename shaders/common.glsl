@@ -18,13 +18,14 @@ layout(set = 1, binding = 2) uniform Frame {
     vec4 sun_dir;     /* towards the sun (world, normalised) */
     vec4 sun_color;   /* radiance */
     vec4 ambient;     /* sky/ambient radiance */
-    uvec4 options;    /* x debug view, y PBR preview, z background vertex count, w painter's order */
+    uvec4 options;    /* x debug view, y lighting on, z background vertex count, w painter's order */
     vec4 bias;        /* x first biased vertex, y end, z per-vertex depth scale */
     vec4 sky;         /* x procedural sky on, y exposure, z cloud cover 0..1, w time (s) */
     vec4 ground_albedo; /* rgb: the ground beyond the track, seen in the procedural sky */
+    uvec4 rt;         /* x frame counter (random seeds), y TLAS valid, z first triangle in it */
 } frame;
 
-#define GBUFFER_BINDING_BASE 10
+#define GBUFFER_BINDING_BASE 12
 
 /* texture flags (vkr_texture_create) */
 const uint TEX_CUTOUT = 1u;      /* alpha only 0 / 1 (informational) */
@@ -35,18 +36,49 @@ struct Vertex {
     vec2 uv;
     vec4 color;
     uint tex;
+    uint normal; /* packed, see unpack_normal */
 };
 
-/* DrawVertex (scene/objdraw.h): pos[3], uv[2], color RGBA8, tex: 7 dwords */
+/* DrawVertex (scene/objdraw.h): pos[3], uv[2], color RGBA8, tex, normal: 8 dwords */
 Vertex fetch_vertex(uint i)
 {
-    uint b = i * 7u;
+    uint b = i * 8u;
     Vertex v;
     v.pos = vec3(uintBitsToFloat(vdata[b]), uintBitsToFloat(vdata[b + 1u]), uintBitsToFloat(vdata[b + 2u]));
     v.uv = vec2(uintBitsToFloat(vdata[b + 3u]), uintBitsToFloat(vdata[b + 4u]));
     v.color = unpackUnorm4x8(vdata[b + 5u]);
     v.tex = vdata[b + 6u];
+    v.normal = vdata[b + 7u];
     return v;
+}
+
+bool has_normal(uint n) { return (n & (1u << 30)) != 0u; }
+
+/* snorm 10:10:10 (drawvertex_pack_normal) */
+vec3 unpack_normal(uint n)
+{
+    ivec3 v = ivec3(int(n << 22) >> 22, int(n << 12) >> 22, int(n << 2) >> 22);
+    return normalize(vec3(v) / 511.0);
+}
+
+vec3 srgb_to_linear(vec3 c)
+{
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+/* PCG-based hash: uncorrelated per pixel and frame */
+uvec3 pcg3d(uvec3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+
+vec3 random3(uvec2 pixel, uint frame_index, uint stream)
+{
+    return vec3(pcg3d(uvec3(pixel, frame_index * 4u + stream)) >> 8) * (1.0 / 16777216.0);
 }
 
 /* Triangles that need blending go to the forward pass instead of the visibility buffer. */

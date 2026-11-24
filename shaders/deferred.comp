@@ -1,8 +1,12 @@
-#version 450
+#version 460
+#ifdef USE_RT
+#extension GL_EXT_ray_query : require
+#endif
 /* Deferred shading: G-buffer + depth -> HDR scene colour (lighting, fog, debug views). */
 #include "common.glsl"
 #include "gbuffer.glsl"
 #include "sky.glsl"
+#include "raytrace.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 3, r32ui) uniform readonly uimage2D vis_image;
@@ -11,22 +15,52 @@ layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D scene_color;
 
 const float PI = 3.14159265;
 
-/* GGX / Smith / Schlick (metallic-roughness) */
-vec3 shade_pbr(GSurface s, vec3 v)
+/* Lambertian reflection of the sun (one jittered sample in its disc) and the sky (one
+ * sample drawn from the sky's own distribution), both with ray-traced visibility. One
+ * sample per pixel: noisy until accumulation/denoising exists. */
+const float SKY_SAMPLE_PROB = 0.5; /* share of sky samples drawn from the sky distribution */
+
+vec3 shade_lambert(ivec2 p, GSurface s, vec3 dir, bool grey)
 {
-    vec3 n = s.normal, l = frame.sun_dir.xyz, h = normalize(l + v);
-    float nl = max(dot(n, l), 0.0), nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
-    float a = max(s.roughness * s.roughness, 1e-3), a2 = a * a;
-    float d = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
-    float k = (s.roughness + 1.0) * (s.roughness + 1.0) / 8.0;
-    float g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
-    vec3 f0 = mix(vec3(0.16 * s.specular * s.specular), s.albedo, s.metallic);
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    vec3 spec = d * g * f / max(4.0 * nl * nv, 1e-4);
-    vec3 diffuse = (1.0 - f) * (1.0 - s.metallic) * s.albedo / PI;
-    vec3 direct = (diffuse + spec) * frame.sun_color.rgb * nl;
-    vec3 ambient = frame.ambient.rgb * s.albedo * (1.0 - s.metallic) * s.ao;
-    return direct + ambient + s.emissive;
+    uint tri = imageLoad(vis_image, p).x - 1u;
+    Vertex a = fetch_vertex(tri * 3u), b = fetch_vertex(tri * 3u + 1u), c = fetch_vertex(tri * 3u + 2u);
+    vec3 ng = cross(b.pos - a.pos, c.pos - a.pos);
+    ng = dot(ng, ng) > 0.0 ? normalize(ng) : s.normal;
+    if (dot(ng, dir) > 0.0)
+        ng = -ng;
+    /* exact hit point: the view ray against the triangle's plane */
+    float t = dot(a.pos - frame.camera.xyz, ng) / min(dot(dir, ng), -1e-6);
+    vec3 pos = frame.camera.xyz + dir * t;
+    vec3 o = pos + ng * (2e-3 + 2e-5 * t);
+    vec3 n = s.normal;
+    vec3 albedo = grey ? vec3(0.5) : srgb_to_linear(s.albedo);
+
+    vec3 u_sun = random3(uvec2(p), frame.rt.x, 0u);
+    vec3 u_sky = random3(uvec2(p), frame.rt.x, 1u);
+
+    vec3 l = sample_cone(sky_sun_dir(), cos(SUN_ANGULAR_RADIUS), u_sun.xy);
+    float nl = dot(ng, l) > 0.0 ? max(dot(n, l), 0.0) : 0.0;
+    vec3 e_sun = vec3(0.0);
+    if (nl > 0.0)
+        e_sun = sky_state.sun_transmittance.rgb * nl * visibility(o, l, 1e6, tri);
+
+    /* One sky sample, one-sample MIS (balance heuristic) between the sky's importance
+     * sampling and cosine sampling around n: the sky distribution alone puts most samples
+     * behind surfaces that face away from the sun. */
+    vec3 w;
+    if (random3(uvec2(p), frame.rt.x, 2u).x < SKY_SAMPLE_PROB) {
+        float unused;
+        w = sky_sample(u_sky, unused);
+    } else {
+        w = sample_cosine(n, u_sky.xy);
+    }
+    float nw = dot(ng, w) > 0.0 ? max(dot(n, w), 0.0) : 0.0;
+    float pdf = SKY_SAMPLE_PROB * sky_pdf(w) + (1.0 - SKY_SAMPLE_PROB) * max(dot(n, w), 0.0) / SKY_PI;
+    vec3 e_sky = vec3(0.0);
+    if (nw > 0.0 && pdf > 0.0)
+        e_sky = sky_radiance(w) * nw / pdf * visibility(o, w, 1e6, tri);
+
+    return albedo / SKY_PI * (e_sun + e_sky) + s.emissive;
 }
 
 uint hash(uint x)
@@ -64,13 +98,13 @@ void main()
     if (s.shading == SHADING_EMPTY)
         color = sky_enabled() ? sky_color(dir) : frame.clear_color.rgb;
     else if (s.shading == SHADING_PBR || (frame.options.y != 0u && s.shading == SHADING_UNLIT))
-        color = shade_pbr(s, v);
+        color = sky_to_display(shade_lambert(p, s, dir, frame.options.x == 7u));
     else
         color = s.albedo + s.emissive;
     if (s.shading != SHADING_EMPTY)
         color = mix(color, fog_color, fog_factor(dist));
 
-    switch (frame.options.x) { /* debug views */
+    switch (frame.options.x) { /* debug views (7 = lighting on grey albedo, above) */
     case 1u: color = s.albedo; break;
     case 2u: color = s.normal * 0.5 + 0.5; break;
     case 3u: color = vec3(s.roughness, s.metallic, s.ao); break;
