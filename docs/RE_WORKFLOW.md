@@ -44,6 +44,7 @@ files are their logs):
 | `FixCrtSignatures.java` | Gives MSVC x87 helpers (`__ftol`, …) their real register signatures, then recommits callers |
 | `FixThiscall.java` | Marks functions that read an unbound ECX as `__thiscall` (repeats until nothing changes) |
 | `CommitParams.java` | Commits decompiler-recovered params/returns so call sites get real prototypes |
+| `FixFtolTailcalls.java` | Functions ending in `jmp __ftol` get an int return (Ghidra types them void), then callers are recommitted |
 | `ApplySignatures.java` | Applies hand-verified prototypes from `re/signatures.txt` (`addr<TAB>prototype`, `#` comments) and recommits callers. Add an entry there when the decompiler gets a signature wrong (e.g. hand-written x87 helpers near the multibody runtime at 0x4a7fc9) |
 
 Exporters (argument: output dir, normally `$PWD/re/out`):
@@ -94,7 +95,9 @@ likely in the same module.
 
 | Range / addr | What |
 |---|---|
-| 0x45f400–0x467100 | Track physics module (`.trk` loader, dlong/dlat ↔ world, surface queries), see `re/select/track.txt` |
+| 0x45f400–0x467100 | Track physics module (`.trk` loader, dlong/dlat ↔ world, surface queries), see `re/select/sim.txt` |
+| 0x4a12e0, 0x4a2030, 0x4a4a20, 0x4a15a0 | Player car physics entry points (body setup, multibody build, per-tick integration, placement) |
+| 0x4a7fc9… | hand-written x87 helpers next to the multibody runtime (`re/signatures.txt`) |
 | 0x4c7880 | plane-side test used by PRIM BSP ops |
 | 0x4c9730 | PRIM interpreter (jump table 0x570330) |
 | 0x4c9e10 | 3DO loader (parse list 0x56ff28) |
@@ -119,13 +122,20 @@ likely in the same module.
   decompilation before building M5, then record it in `ARCHITECTURE.md`.
 * Never "fix" a physics quirk you find. Document it and reproduce it.
 
-## 6. decomp→C translation (oracle pipeline)
+## 6. decomp→C translation (bootstrap / oracle pipeline)
 
 `re/tools/decomp2c.py` makes `gpl_rc.c` compilable as i386 C against `src/sim/ghidra.h`:
 
+Normal entry point: `python3 re/tools/gen_sim.py` regenerates everything in `src/sim/gen/`
+from `re/select/sim.txt`. It adds `gcall_table.inc`, `gcall_protos.h`, and `stubs.c` on top
+of the decomp2c outputs, and treats any original-named function defined in `src/sim/*.c` or
+`src/sim/fix/*.c` as native. After fixing signatures in Ghidra, `re/tools/reexport.sh`
+re-exports only the selection, its missing callees, and `signatures.txt` entries
+(→ `re/out/gpl_rc_part.c`) instead of the whole binary. Direct use:
+
 ```sh
-python3 re/tools/decomp2c.py --select re/select/track.txt \
-    --out src/sim/gen/track_gen.c --overrides src/sim/fix [--stop addr,addr]
+python3 re/tools/decomp2c.py --select re/select/sim.txt \
+    --out src/sim/gen/sim_gen.c --overrides src/sim/fix [--stop addr,addr]
 ```
 
 Selection lines: `004a38f0` (one function), `45f400-467100` (range),
@@ -139,8 +149,11 @@ are live at their original addresses. `psys.c` provides native memory, file/libf
 and profile services under their original export names. Build with `-m32` (needs a
 multilib toolchain).
 
-Remember the purpose: this is a **dev-only oracle** for understanding and differential tests.
-Clean portable code in `src/race/` is what ships.
+Purpose: phase 1 uses it to **boot a first prototype** on the original game logic. Phase 2
+keeps it as the **oracle** for differential tests while each module is rewritten as clean,
+portable code (`src/race/`, …), which is what ships. To grow the bootstrap, add ranges or `tree:` closures to `re/select/sim.txt` (with a comment
+saying what they are), regenerate, then work through `sim_gen.c.missing.txt` and any stubs
+that fire at runtime.
 
 ## 7. Turning understanding into clean code
 

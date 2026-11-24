@@ -39,7 +39,7 @@ outside that boundary may be modern. Everything inside reproduces the original.
 |---|---|---|
 | Linux x86-64/arm64 | Vulkan | dev platform, Wayland + X11 via SDL3 |
 | Windows x86-64/arm64 | Vulkan | MSVC and MinGW should both build. No POSIX in shared code |
-| macOS arm64/x86-64 | Vulkan via MoltenVK | enable `VK_KHR_portability_enumeration`/`portability_subset`. No 32-bit, so the i386 oracle never runs here |
+| macOS arm64/x86-64 | Vulkan via MoltenVK | enable `VK_KHR_portability_enumeration`/`portability_subset`. No 32-bit, so the i386 bootstrap/oracle (`src/sim`) never runs here |
 
 Portability checklist for every change:
 * File access only through `core/fs` (game-relative, case-insensitive, `\` or `/`). Original

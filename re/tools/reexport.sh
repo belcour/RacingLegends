@@ -11,6 +11,9 @@ for l in open('src/sim/gen/sim_gen.c.missing.txt'): addrs.add(l.split('\t')[0])
 for l in open('re/signatures.txt'):
     l=l.strip()
     if l and not l.startswith('#'): addrs.add(l.split('\t')[0])
+import os
+if os.path.exists('re/out/reexport_extra.txt'):
+    addrs |= set(l.strip() for l in open('re/out/reexport_extra.txt') if l.strip())
 open('re/out/reexport.txt','w').write('\n'.join(sorted(addrs))+'\n')
 print(len(addrs),'functions to re-export')
 PY

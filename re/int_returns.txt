@@ -1,0 +1,18 @@
+# void-typed functions that tail-return a callee's EAX (found by scanning call;ret endings)
+00461960
+004650a0
+00466d70
+00467fb0
+00467fc0
+00467ff0
+004683f0
+0046dc20
+0046dce0
+0046dcf0
+0047c6e0
+0047c9b0
+0047c9d0
+00493990
+004c4bc0
+004c4cf0
+004c4d80

@@ -35,13 +35,13 @@ simulation.
 
 ## 2. Hard rules
 
-* **No original code or data in git.** Never commit anything from `gpl.exe`, its DLLs, or
-  game data: no decompiler output, no translated functions, no extracted assets, screenshots
-  of copyrighted art in docs, or tables copied byte for byte. Derived artefacts stay in
-  git-ignored places: `re/out/`, `re/ghidra_proj/`, `out/`, `build/`, `tools/`.
-  ⚠️ `src/sim/gen/` currently holds machine-translated decompiler output and is **not** yet
-  git-ignored. Never `git add` it (see §6).
-* **Clean-room style reimplementation.** Read the decompilation to understand *behaviour*
+* **No original data in git, and no derived code in releases.** Never commit game data
+  (extracted assets, copyrighted art in docs) or raw Ghidra exports. Derived artefacts stay
+  in git-ignored places: `re/out/`, `re/ghidra_proj/`, `out/`, `build/`, `tools/`.
+  Machine-translated code (`src/sim/gen/`, git-ignored, regenerated from `re/out/`) is a
+  temporary **dev-only bootstrap** (§6). **Never commit it** (no `git add -f`). It must never end up in a
+  release build, and every piece of it is eventually replaced by clean code.
+* **Clean reimplementation is the end state.** Read the decompilation to understand *behaviour*
   (algorithms, constants, data layouts, order of operations), then write idiomatic, named,
   commented C. Constants and data layouts are facts and may be reproduced. Cite the original
   address in a comment (`/* 0x4c7880 */`) so others can check your work.
@@ -69,14 +69,14 @@ src/assets/           piff, dat (libfile archives), bitmap (BMAP/MIP/SRB → RGB
 src/scene/            objdraw: PRIM display-list interpreter → world-space triangles in painter's order
 src/render/           vkr: Vulkan 1.3 renderer (bindless, one draw per frame), shaders in /shaders
 src/platform/         (empty) SDL3 window/input/haptics/audio glue goes here
-src/sim/              EXPERIMENTAL, uncommitted: i386 harness that runs decompiler-translated code (see §6)
+src/sim/              dev-only bootstrap: i386 runtime for decompiler-translated code (see §6)
 src/third_party/      vendored single-header libs (stb_image_write)
 tools-src/            gpltool (asset CLI), gplview (track/car viewer)
 shaders/              GLSL → SPIR-V at build time (glslc), embedded as C arrays
 re/ghidra_scripts/    Ghidra headless scripts (ours)
-re/tools/decomp2c.py  decompiler output → compilable i386 C translator
+re/tools/             decomp2c.py (decompiler output → i386 C), gen_sim.py (regenerate src/sim/gen), reexport.sh
 re/signatures.txt     hand-verified prototypes applied by ApplySignatures.java
-re/select/            selection lists of address ranges for decomp2c
+re/select/            selection lists for decomp2c (sim.txt = current bootstrap selection)
 re/out/               (ignored) Ghidra exports: gpl_all.c, gpl_rc.c, *.tsv
 re/ghidra_proj/       (ignored) Ghidra project
 tools/                (ignored) portable JDK + Ghidra
@@ -139,27 +139,49 @@ Follow the style of the existing code:
   Ask before adding anything else.
 * Keep `gplcore` free of SDL/Vulkan so the simulation, assets, and tools build headless.
 
-## 6. The `src/sim/` experiment (read before touching it)
+## 6. Two-phase strategy and `src/sim/` (read before touching it)
 
-What it is: `re/tools/decomp2c.py` turns Ghidra output (`re/out/gpl_rc.c`) for a chosen
-address range (`re/select/track.txt` = track physics module 0x45f400–0x467100) into C
-(`src/sim/gen/track_gen.c` + protos/missing/gcall tables). That C compiles only with `-m32`.
-It runs against `gmem` (the user's `gpl.exe` image mapped at 0x400000) and `psys.c` (native
-stand-ins for the psys kernel: memAlloc, file/libfile, task timing, profile). It is not in
-`CMakeLists.txt` yet.
+The project gets to a running game in two phases:
 
-Its role: a **development oracle**, a fast way to run the original algorithms for
-understanding and differential testing (it overlaps with PLAN's `tests/oracle/`). It **cannot
-be the shipped simulation**. It is i386-only (no macOS, no arm64), uses Linux `mmap` at fixed
-addresses, contains code derived from the binary, and is unreadable.
+1. **Bootstrap (now): recompile to boot.** `re/tools/gen_sim.py` runs `decomp2c.py` on
+   `re/select/sim.txt` and regenerates `src/sim/gen/`. That selection is the track module
+   0x45f400–0x467100 plus call-graph closures of the track and player-car-physics entry
+   points. Outputs: `sim_gen.c` + protos/missing tables, `gcall_table.inc`/`gcall_protos.h`
+   (original address → function, for indirect calls), and `stubs.c` (stubs that abort
+   loudly for functions referenced but not provided). The code builds only as i386 and runs
+   against `gmem` (the user's `gpl.exe` image mapped at 0x400000), `psys.c` (native psys
+   kernel: memAlloc, file/libfile, task timing, profile), `gcall.c`, and `runtime.c` (CRT
+   helpers, stub reporting). The host is `gplsim` (`src/sim/main.c`, e.g.
+   `gplsim --root .. trk daytona`). Native code (our renderer, SDL3 input/audio, asset layer)
+   will replace the Win32/rasterizer/Miles layers underneath. The goal is a **first
+   bootable, drivable prototype** on Linux/i386 that runs the original game logic.
+2. **Reimplementation: replace module by module.** Each translated module is rewritten as
+   native, portable, readable C in `src/race/` (or `src/ui/`, …). The translated version
+   stays as the **oracle** the rewrite is diff-tested against. When a module is fully
+   replaced and verified, it is dropped from the selection. The finished game contains no
+   translated code and runs on every platform.
+
+Constraints of the bootstrap code: it is i386-only (no macOS, no arm64) and uses Linux
+`mmap` at fixed addresses. It is derived from the binary and unreadable. So it is never
+the shipped product, and portable-code rules (§2) don't apply inside `src/sim/`.
 
 Rules:
-* Generated files (`src/sim/gen/*`) are rebuilt from `re/out/`. Never hand-edit them. Put
-  corrected functions in `src/sim/fix/` (decomp2c skips any function defined there).
-* Never commit `src/sim/gen/`. If you wire the oracle into CMake, put it behind an option
-  (e.g. `-DGPL_ORACLE=ON`), off by default, Linux/i386 only.
-* The shipped simulation goes in `src/race/` as native, portable, readable C. It is written
-  from the understanding the oracle gives and **tested against it**.
+* Generated files (`src/sim/gen/*`) are git-ignored, never committed, and rebuilt from
+  `re/out/`. Never hand-edit them. Put
+  corrected or hand-written replacements in `src/sim/fix/`, using the original function name
+  (decomp2c skips any function defined there).
+* Implement entries of `*.missing.txt` either by widening the selection, in `src/sim/fix/`,
+  or as a native service in `psys.c` (psys kernel, Win32, rasterizer, and Miles calls belong
+  there, mapped onto our modules).
+* `src/sim/CMakeLists.txt` is a separate i386 project (`-m32`, needs a multilib toolchain):
+  `python3 re/tools/gen_sim.py && cmake -S src/sim -B build-sim && cmake --build build-sim`.
+  If you hook it into the top-level build, do it as an optional external project. The
+  portable targets (`gplcore`, `gplrender`, tools) must keep building as 64-bit without it.
+* "called untranslated original function X" means a stub fired. Add X to the selection,
+  `src/sim/fix/`, or `psys.c`, then regenerate.
+* Bootstrap work may move fast, but record every RE fact you learn in `ARCHITECTURE.md`.
+  That knowledge is what phase 2 uses.
+* Keep the TODO(verify) markers in the docs until someone has actually checked them.
 
 ## 7. Verifying changes
 

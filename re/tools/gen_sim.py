@@ -66,6 +66,7 @@ def main():
     with open(out + ".missing.txt") as f:
         for line in f:
             ad, nm, proto = line.rstrip("\n").split("\t")
+            nm = nm.replace("::", "__").replace("~", "dtor_")
             if nm not in natives:
                 missing.append((ad, nm, proto))
     for ad, nm, _ in missing:

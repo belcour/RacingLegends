@@ -1,0 +1,13 @@
+# Targeted fixes applied by decomp2c.py to generated functions (regex over the function text).
+# function<TAB>python regex<TAB>replacement   (\t and \n escapes allowed in the replacement)
+#
+# 0x4a2770: steering response curve. The CRT pow (0x51f680) takes its operands on the x87 stack:
+# base = |steer| (0x78ac70), exponent = DAT_0055d2d8 - (-1.0) (= 1.4 by default).
+FUN_004a2770	FUN_0051f680\(\);\s*fVar13 = -extraout_ST0_00;	fVar13 = -powl(-(long double)_DAT_0078ac70, (long double)_DAT_0055d2d8 - -1.0L);
+FUN_004a2770	FUN_0051f680\(\);\s*fVar13 = extraout_ST0;	fVar13 = powl((long double)_DAT_0078ac70, (long double)_DAT_0055d2d8 - -1.0L);
+# NaN tracing hooks for the mode-0 setters (debug aid; gh_nan_check is a no-op unless GPLSIM_NANTRACE)
+FUN_00475bc0	\{\n	{ gh_nan_check(gh_u2f(param_2), 0x475bc0);\n
+FUN_00475c90	\{\n	{ gh_nan_check(param_2, 0x475c90);\n
+# 0x472890: narrow phase. The shape method is called on the other object's shape (ECX =
+# *(*(this+4)+8)); Ghidra kept only the vtable, so pass the object explicitly.
+FUN_00472890	GCALL\(\*\(code \*\*\)\(iVar2 \+ 0xc\)\)\(\(int\)this \+ 0xc,pfVar1,uVar3\)	GCALL(*(code **)(iVar2 + 0xc))(*(int *)(*(int *)((int)this + 4) + 8), (int)this + 0xc,pfVar1,uVar3)

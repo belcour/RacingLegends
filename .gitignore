@@ -5,7 +5,5 @@
 /re/out/
 /build/
 /out/
-# Machine-translated decompiler output (derived from the copyrighted binary)
-/src/sim/gen/
 # generated translation output is reproducible from re/out (derived from gpl.exe)
 /src/sim/gen/

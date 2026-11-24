@@ -39,12 +39,14 @@ typedef float float4;
 typedef double float8;
 typedef uint16_t wchar16;
 typedef int32_t success; /* psys enum: 1 = success, 0 = failure */
-typedef void code();     /* unprototyped: indirect calls go through GCALL() */
+typedef int code();      /* unprototyped; EAX result. Indirect calls go through GCALL() */
 
 /* Opaque psys / Win32 types that only appear behind pointers. */
 typedef struct PapyFile PapyFile;
+typedef struct CRect CRect;
 typedef struct piffChunk piffChunk;
 typedef struct piffParseList piffParseList;
+typedef uint8_t PapyFile_b, piffParseList_b, piffChunk_b; /* generated code: byte-sized as in Ghidra */
 typedef void *HANDLE;
 typedef void *HWND;
 typedef void *HMODULE;
@@ -55,6 +57,9 @@ typedef int32_t BOOL;
 typedef uint32_t LCID;
 typedef void *FARPROC;
 typedef struct _IO_FILE_GPL FILE_GPL;
+
+/* MSVC SEH frame link (fs:[0]); exceptions are never raised in translated code. */
+extern void *ExceptionList;
 
 #define __thiscall
 #define __cdecl
@@ -87,6 +92,15 @@ static inline uint32_t gh_f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u
 static inline float gh_u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint64_t gh_d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 
+/* Ghidra partial variable access x._B_N_ : N bytes starting at byte B. */
+#define GH_PART(x, b, n) ((uint32_t)(((uint64_t)(x) >> ((b) * 8)) & ((n) >= 4 ? 0xffffffffu : ((1u << ((n) * 8)) - 1u))))
+
+#define GH_SETPART(v, b, n, val)                                                   \
+    do {                                                                           \
+        uint64_t gh_t_ = (uint64_t)(val);                                          \
+        memcpy((uint8_t *)&(v) + (b), &gh_t_, (n));                                \
+    } while (0)
+
 #define ZEXT14(x) ((uint32_t)(uint8_t)(x))
 #define ZEXT24(x) ((uint32_t)(uint16_t)(x))
 #define ZEXT48(x) ((uint64_t)(uint32_t)(x))
@@ -104,6 +118,9 @@ static inline bool SBORROW4(int32_t a, int32_t b) { int32_t r; return __builtin_
 static inline bool SCARRY1(int8_t a, int8_t b) { int8_t r; return __builtin_add_overflow(a, b, &r); }
 static inline bool SBORROW1(int8_t a, int8_t b) { int8_t r; return __builtin_sub_overflow(a, b, &r); }
 static inline bool SBORROW2(int16_t a, int16_t b) { int16_t r; return __builtin_sub_overflow(a, b, &r); }
+/* x86 "lock" prefix markers: the simulation is single-threaded. */
+#define LOCK() ((void)0)
+#define UNLOCK() ((void)0)
 #define POPCOUNT(x) __builtin_popcount((uint32_t)(x))
 
 /* Floating point: computed in x87 extended precision like the original code. */
@@ -147,10 +164,14 @@ static inline uint64_t gh_tb8_u(uint64_t v) { return v; }
 /* MSVC __ftol: truncate toward zero to a 64-bit integer. */
 static inline int64_t __ftol(long double x) { return (int64_t)x; }
 
+void gh_nan_check(float v, uint32_t where);
+
 /* --- Indirect calls through game memory ---------------------------------------------- */
 
 /* Resolve an original code address stored in game memory to its translated function. */
 code *gcall_lookup(uint32_t original_address);
+/* NULL if the original function has no translation. */
+code *gcall_find(uint32_t original_address);
 #define GCALL(expr) ((code *)gcall_lookup((uint32_t)(uintptr_t)(expr)))
 
 #endif

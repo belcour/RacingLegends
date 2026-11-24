@@ -6,7 +6,8 @@ rendering, high refresh rates, modern wheels/pedals/gamepads with force feedback
 the original's hard simulation exactly as it was. You need your own copy of the game. This
 project contains no original code or data.
 
-Status: **M2, Vulkan renderer and viewer**. Development currently happens on Linux.
+Status: **M2, Vulkan renderer and viewer**. Phase 1 (boot a prototype on recompiled original
+logic, `src/sim/`) is in progress. Development currently happens on Linux.
 
 Docs: `AGENTS.md` (contributor/agent guide, start here), `docs/PLAN.md` (milestones),
 `docs/ARCHITECTURE.md` (original binary and formats), `docs/RE_WORKFLOW.md`

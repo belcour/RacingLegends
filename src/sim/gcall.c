@@ -3,7 +3,9 @@
  * around as values); calls through them are redirected here. */
 #include "ghidra.h"
 
+#include <setjmp.h>
 #include <stdio.h>
+#include "stub.h"
 #include <stdlib.h>
 
 typedef struct GCallEntry {
@@ -24,12 +26,11 @@ static int cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-code *gcall_lookup(uint32_t addr)
+static GCallEntry *sorted;
+static size_t n;
+
+code *gcall_find(uint32_t addr)
 {
-    if (addr < 0x401000u || addr >= 0x536000u)
-        return (code *)(uintptr_t)addr; /* already a native function pointer */
-    static GCallEntry *sorted;
-    static size_t n;
     if (!sorted) {
         n = sizeof g_table / sizeof g_table[0];
         sorted = malloc(sizeof g_table);
@@ -38,9 +39,20 @@ code *gcall_lookup(uint32_t addr)
     }
     GCallEntry key = {addr, NULL};
     GCallEntry *e = bsearch(&key, sorted, n, sizeof *sorted, cmp);
-    if (!e) {
+    return e ? e->fn : NULL;
+}
+
+code *gcall_lookup(uint32_t addr)
+{
+    if (addr < 0x401000u || addr >= 0x536000u)
+        return (code *)(uintptr_t)addr; /* already a native function pointer */
+    code *fn = gcall_find(addr);
+    if (!fn) {
+        extern jmp_buf *gpl_stub_escape;
+        if (gpl_stub_escape)
+            gpl_stub("indirect call", addr);
         fprintf(stderr, "gcall: no translation for original function %#x\n", addr);
         abort();
     }
-    return e->fn;
+    return fn;
 }

@@ -50,9 +50,18 @@ public class ApplySignatures extends GhidraScript {
             Function f = getFunctionAt(toAddr(p[0]));
             if (f == null) { println("no function at " + p[0]); continue; }
             String proto = p[1].replaceAll("\\bFUN_[0-9a-f]{8}\\b", f.getName()).replaceAll(";\\s*$", "");
+            String conv = null;
+            java.util.regex.Matcher cm = java.util.regex.Pattern.compile("\\b(__thiscall|__cdecl|__stdcall|__fastcall)\\b").matcher(proto);
+            if (cm.find()) {
+                conv = cm.group(1);
+                proto = proto.replace(conv, "").replaceAll("\\s+", " ");
+                if (conv.equals("__thiscall"))  // 'this' is implicit for __thiscall
+                    proto = proto.replaceFirst("\\(\\s*void\\s*\\*\\s*this\\s*,?\\s*", "(");
+            }
             FunctionDefinitionDataType sig = parser.parse(f.getSignature(), proto);
             ApplyFunctionSignatureCmd cmd = new ApplyFunctionSignatureCmd(f.getEntryPoint(), sig, SourceType.USER_DEFINED);
             if (!cmd.applyTo(currentProgram, monitor)) { println("failed " + p[0] + ": " + cmd.getStatusMsg()); continue; }
+            if (conv != null) f.setCallingConvention(conv);
             fixFloatReturn(f);
             callers.addAll(f.getCallingFunctions(monitor));
             n++;

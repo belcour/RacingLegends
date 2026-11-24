@@ -45,13 +45,19 @@ original `gpl.exe` code into memory (fixed base 0x400000) and calls individual o
 functions with controlled inputs, without running the game. Then it compares the results with
 the reimplemented function. It is used only during development and never ships.
 
-Current state (uncommitted experiment): instead of mapping and executing the original
-machine code, `src/sim/` recompiles Ghidra's decompilation (`re/tools/decomp2c.py`) as i386
-C against the original exe image mapped at 0x400000 (`src/sim/gmem.c`) with native psys
-stand-ins (`src/sim/psys.c`). The first selection is the track physics module
-(0x45f400–0x467100). Either way the oracle is Linux/i386-only and dev-only. The shipped
-simulation is clean portable code in `src/race/` tested against it. Generated sources
-(`src/sim/gen/`) must not be committed. See `docs/RE_WORKFLOW.md` §6.
+## Strategy: bootstrap, then reimplement
+
+**Phase 1, bootstrap (current).** To get a first game running quickly, `src/sim/` recompiles
+Ghidra's decompilation (`re/tools/decomp2c.py`) as i386 C. It runs against the original exe
+image mapped at 0x400000 (`src/sim/gmem.c`), with native psys/Win32/rasterizer/Miles
+stand-ins (`src/sim/psys.c`) that call our renderer, asset layer, and SDL3. The first
+selection is the track physics module (0x45f400–0x467100), and selections grow until the
+game boots and drives. Linux/i386 only, dev only, never released.
+
+**Phase 2, reimplementation.** Module by module, the translated code is replaced by clean,
+portable C (`src/race/`, `src/ui/`, …), diff-tested against the translated version, which
+serves as the oracle above. The milestones below describe the end state of this phase.
+Generated sources (`src/sim/gen/`) are regenerated from `re/out/` and are never committed. See `AGENTS.md` §6 and `docs/RE_WORKFLOW.md` §6.
 
 ## Layout
 
@@ -63,7 +69,7 @@ src/platform SDL3 window/input/haptics/audio (the only place for OS-specific cod
 src/race     simulation (physics, AI, track)
 src/ui       front-end
 src/audio    mixer and engine-sound synthesis
-src/sim      dev-only oracle harness for decompiler-translated code (i386, not shipped)
+src/sim      phase-1 bootstrap / oracle: runtime for decompiler-translated code (i386, not shipped)
 tests/       CTest tests (tests/oracle/ for differential tests)
 tools-src    gpltool (asset CLI), gplview (viewer)
 re/          reverse-engineering scripts (Ghidra), notes. Generated output is git-ignored

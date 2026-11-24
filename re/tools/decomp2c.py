@@ -115,9 +115,13 @@ def c_type(tname, size):
     return base + (" " + stars if stars else ""), ""
 
 
+BYTE_TYPES_RE = re.compile(r"\b(PapyFile|piffParseList|piffChunk)\b")
+
+
 def sanitize_signature(sig):
     """Make a Ghidra prototype compilable: unknown type names become void (behind pointers)."""
     sig = sig.strip().rstrip(";")
+    sig = re.sub(r"\b([A-Za-z_]\w*)::(~?[A-Za-z_]\w*)", lambda m: m.group(1) + "__" + m.group(2).replace("~", "dtor_"), sig)
     sig = sig.replace("__thiscall ", "").replace("__cdecl ", "").replace("__stdcall ", "")
     sig = sig.replace("__fastcall ", "")
 
@@ -186,6 +190,36 @@ def find_matching(s, i):
     return -1
 
 
+def strip_cast(e):
+    e = e.strip()
+    m = re.match(r"^\(\s*[A-Za-z_][\w ]*\*+\s*\)\s*(.*)$", e, re.S)
+    return m.group(1) if m else e
+
+
+def vtable_object(callee):
+    """If callee (text inside GCALL) is an MSVC vtable slot fetch, return the object expression."""
+    c = callee.strip()
+    # *(code **)(VT + off) with VT = *(T *)OBJ  or  **(T **)(P)
+    m = re.match(r"^\*\(code \*\*\)\((.*)\)$", c, re.S)
+    if m:
+        inner = m.group(1).strip()
+        k = inner.rfind(" + ")
+        if k > 0 and re.match(r"^(0x[0-9a-f]+|\d+)$", inner[k + 3:].strip()):
+            vt = inner[:k].strip()
+            if vt.startswith("*"):
+                return strip_cast(vt[1:])
+        return None
+    # *(code *)**(T **)OBJ  or  (code *)**(T **)OBJ : slot 0, vtable = *(T **)OBJ
+    m = re.match(r"^\*?\(code \*\)\s*\*\s*\*(.*)$", c, re.S)
+    if m:
+        return strip_cast(m.group(1))
+    # *(code **)*P : slot 0, vtable = *P
+    m = re.match(r"^\*\(code \*\*\)\s*\*(.*)$", c, re.S)
+    if m:
+        return strip_cast(m.group(1))
+    return None
+
+
 def rewrite_indirect_calls(body):
     """(*E)(args) -> GCALL(E)(args) for any callee expression E."""
     out = []
@@ -196,7 +230,7 @@ def rewrite_indirect_calls(body):
             j = find_matching(body, i)
             if j > 0:
                 k = j + 1
-                while k < n and body[k] in " \t":
+                while k < n and body[k] in " \t\r\n":
                     k += 1
                 prev = body[:i].rstrip()[-1:] if body[:i].rstrip() else ""
                 # A call through a pointer: "(*E)(" not preceded by an identifier/')' (which
@@ -204,7 +238,15 @@ def rewrite_indirect_calls(body):
                 if k < n and body[k] == "(" and not re.match(r"[A-Za-z0-9_\]]", prev or " "):
                     inner = body[i + 2:j]
                     inner = rewrite_indirect_calls(inner)
+                    obj = vtable_object(inner)
                     out.append("GCALL(" + inner + ")")
+                    if obj is not None:
+                        # MSVC virtual call: __thiscall with the object in ECX -> first argument
+                        ae = find_matching(body, k)
+                        args = body[k + 1:ae].strip()
+                        out.append(body[j + 1:k] + "((int)(" + obj + ")" + (", " + args if args else "") + ")")
+                        i = ae + 1
+                        continue
                     i = j + 1
                     continue
         out.append(body[i])
@@ -254,6 +296,62 @@ def rebuild_stack_frame(body):
     return "".join(out), macros
 
 
+def float_param_mask(sig):
+    """Indices of float parameters in a sanitized prototype."""
+    m = re.match(r"^.*?\b[A-Za-z_]\w*\s*\((.*)\)$", sig or "")
+    if not m or m.group(1).strip() in ("", "void"):
+        return []
+    out = []
+    for i, p in enumerate(m.group(1).split(",")):
+        toks = p.strip().split()
+        if toks and toks[0] == "float" and "*" not in p:
+            out.append(i)
+    return out
+
+
+def wrap_float_args(body, fmask):
+    """Wrap arguments bound to float parameters with GH_RF (Ghidra passes raw 4-byte slots)."""
+    out = []
+    i = 0
+    rx = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    while True:
+        m = rx.search(body, i)
+        if not m:
+            out.append(body[i:])
+            break
+        nm = m.group(1)
+        lp = m.end() - 1
+        if nm not in fmask or not fmask[nm]:
+            out.append(body[i:m.end()])
+            i = m.end()
+            continue
+        rp = find_matching(body, lp)
+        if rp < 0:
+            out.append(body[i:m.end()])
+            i = m.end()
+            continue
+        inner = body[lp + 1:rp]
+        args, depth, start = [], 0, 0
+        for k, c in enumerate(inner):
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            elif c == "," and depth == 0:
+                args.append(inner[start:k])
+                start = k + 1
+        args.append(inner[start:])
+        args = [wrap_float_args(a, fmask) for a in args]
+        for idx in fmask[nm]:
+            if idx < len(args) and args[idx].strip():
+                a = args[idx]
+                lead = a[:len(a) - len(a.lstrip())]
+                args[idx] = lead + "GH_RF(" + a.strip() + ")"
+        out.append(body[i:lp + 1] + ",".join(args) + ")")
+        i = rp + 1
+    return "".join(out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--select", required=True)
@@ -276,9 +374,11 @@ def main():
         if len(r) >= 3:
             gtypes[r[0]] = (r[2], r[1])
     callees = collections.defaultdict(set)
+    callee_by_name = collections.defaultdict(dict)
     for r in load_tsv("calls.tsv"):
         if len(r) >= 4:
             callees[r[0]].add(r[2])
+            callee_by_name[r[0]][r[3]] = r[2]
 
     # Overrides: functions implemented by hand.
     overridden = set()
@@ -295,6 +395,25 @@ def main():
     stop = set(a.zfill(8) for a in args.stop.split(",") if a)
     selected = set()
     excluded = set()
+    pending_trees = []
+    noscan = set()
+
+    def walk_tree(root, tstop):
+        st = [root]
+        visited = set()
+        while st:
+            a = st.pop()
+            if a in visited or a in tstop or a in stop:
+                continue
+            visited.add(a)
+            if a not in funcs:
+                continue
+            nm = funcs[a][0]
+            if not (nm.startswith("FUN_") or nm.startswith("thunk_FUN_")) or int(a, 16) >= 0x51e000:
+                continue
+            selected.add(a)
+            st.extend(callees[a])
+
     with open(args.select) as f:
         for line in f:
             line = line.split("#")[0].strip()
@@ -303,25 +422,47 @@ def main():
             if line.startswith("-"):
                 excluded.add(line[1:].strip().zfill(8))
                 continue
+            if line.startswith("vtable:"):
+                # vtable:<addr> -> every code pointer of the table becomes a tree root
+                import struct as _st
+                if not hasattr(main, "_img"):
+                    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "gpl.exe")
+                    data = open(exe, "rb").read()
+                    pe = _st.unpack_from("<I", data, 0x3c)[0]
+                    nsec = _st.unpack_from("<H", data, pe + 6)[0]
+                    opt = pe + 24
+                    sec = opt + _st.unpack_from("<H", data, pe + 20)[0]
+                    secs = []
+                    for i in range(nsec):
+                        o = sec + i * 40
+                        va, raw, ptr = _st.unpack_from("<III", data, o + 12)
+                        secs.append((0x400000 + va, raw, ptr))
+                    main._img = (data, secs)
+                data, secs = main._img
+                def rd(a):
+                    for va, raw, ptr in secs:
+                        if va <= a < va + raw:
+                            return _st.unpack_from("<I", data, ptr + a - va)[0]
+                    return 0
+                a = int(line[7:].strip(), 16)
+                roots = []
+                while 0x401000 <= rd(a) < 0x536000:
+                    roots.append("%08x" % rd(a))
+                    a += 4
+                pending_trees.extend(roots)
+                continue
+            if line.startswith("ctor:"):
+                # static constructor: its closure, without following the code pointers it stores
+                # (vtables, atexit destructors)
+                before = set(selected)
+                walk_tree(line[5:].strip().zfill(8), set())
+                noscan.update(selected - before)
+                continue
             if line.startswith("tree:"):
                 parts = line[5:].split(":")
                 root = parts[0].zfill(8)
                 tstop = set(a.zfill(8) for a in parts[1].split(",")) if len(parts) > 1 and parts[1] else set()
-                st = [root]
-                visited = set()
-                while st:
-                    a = st.pop()
-                    if a in visited or a in tstop or a in stop:
-                        continue
-                    visited.add(a)
-                    if a not in funcs:
-                        continue
-                    nm = funcs[a][0]
-                    # never pull CRT / Win32 / library code into the translation
-                    if not (nm.startswith("FUN_") or nm.startswith("thunk_FUN_")) or int(a, 16) >= 0x51e000:
-                        continue
-                    selected.add(a)
-                    st.extend(callees[a])
+                walk_tree(root, tstop)
                 continue
             if "-" in line:
                 lo, hi = (int(x, 16) for x in line.split("-"))
@@ -329,10 +470,88 @@ def main():
                     if lo <= int(a, 16) < hi:
                         selected.add(a)
                 continue
-            selected.add(line.zfill(8))
+            if line.zfill(8) in funcs:
+                selected.add(line.zfill(8))
+            else:
+                print("note: %s is not a function in the export" % line, file=sys.stderr)
+    for r in pending_trees:
+        walk_tree(r, set())
+    # exe image reader (for code-pointer tables in data)
+    import struct as _st
+    _exe = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "gpl.exe"), "rb").read()
+    _pe = _st.unpack_from("<I", _exe, 0x3c)[0]
+    _secs = []
+    _sec0 = _pe + 24 + _st.unpack_from("<H", _exe, _pe + 20)[0]
+    for _i in range(_st.unpack_from("<H", _exe, _pe + 6)[0]):
+        _va, _raw, _ptr = _st.unpack_from("<III", _exe, _sec0 + _i * 40 + 12)
+        _secs.append((0x400000 + _va, _raw, _ptr))
+
+    def exe_rd(addr):
+        for va, raw, ptr in _secs:
+            if va <= addr < va + raw - 3:
+                return _st.unpack_from("<I", _exe, ptr + addr - va)[0]
+        return 0
+
+    tables_seen = set()
+
+    # functions used as values (callbacks) and code-pointer tables referenced by selected code
+    scanned = set()
+    while True:
+        before_n = len(selected)
+        for a in sorted(selected - scanned):
+            scanned.add(a)
+            if a in noscan:
+                continue
+            for g in set(m.group(2) for m in GLOBAL_RE.finditer(funcs[a][1])):
+                ga = int(g, 16)
+                if ga in tables_seen or not (0x536000 <= ga < 0x972000):
+                    continue
+                tables_seen.add(ga)
+                # papy piffParseList: {fourcc tag, handler} pairs
+                k = 0
+                while k < 64:
+                    tag, fn = exe_rd(ga + 8 * k), exe_rd(ga + 8 * k + 4)
+                    if not all(32 <= ((tag >> sh) & 0xff) < 127 for sh in (0, 8, 16, 24)):
+                        break
+                    if not (0x401000 <= fn < 0x51e000) or ("%08x" % fn) not in funcs:
+                        break
+                    if "%08x" % fn not in selected:
+                        walk_tree("%08x" % fn, set())
+                    k += 1
+                k = 0
+                while k < 512:
+                    v = exe_rd(ga + 4 * k)
+                    if not (0x401000 <= v < 0x51e000) or ("%08x" % v) not in funcs:
+                        break
+                    if "%08x" % v not in selected:
+                        walk_tree("%08x" % v, set())
+                    k += 1
+            for nm in set(FUNC_NAME_RE.findall(funcs[a][1])):
+                ad = name_to_addr.get(nm)
+                if ad and ad not in selected and ad not in excluded and ad not in stop:
+                    if re.search(r"\b" + nm + r"\b(?!\s*\()", funcs[a][1]):
+                        walk_tree(ad, set())
+        if len(selected) == before_n:
+            break
     selected -= excluded
     selected -= stop
     selected = sorted(a for a in selected if a in funcs and funcs[a][0] not in overridden)
+
+    fmask = {}
+    for ad, sig in protos.items():
+        if ad in funcs:
+            fm = float_param_mask(sanitize_signature(sig) or "")
+            if fm:
+                fmask[funcs[ad][0]] = fm
+
+    patches = collections.defaultdict(list)
+    ppath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patches.txt")
+    if os.path.exists(ppath):
+        for line in open(ppath):
+            if not line.strip() or line.startswith("#"):
+                continue
+            fn_, rx_, rep_ = line.rstrip("\n").split("\t", 2)
+            patches[fn_].append((re.compile(rx_), rep_.replace("\\n", "\n").replace("\\t", "\t")))
 
     out_c = []
     out_c.append("/* Generated by re/tools/decomp2c.py from the Ghidra decompilation of gpl.exe.\n"
@@ -349,8 +568,22 @@ def main():
         body = body.replace("switchD_", "switchD_")
         # namespace-qualified jump tables: X::switchdataD_ADDR -> switchdataD_ADDR
         body = re.sub(r"\bswitchD_[0-9a-f]{8}::(switchdataD_[0-9a-f]{8})", r"\1", body)
+        def qual(m, a=a):
+            target = callee_by_name[a].get(m.group(2))
+            if target and m.group(1).startswith("switchD_"):
+                funcs.setdefault(target, funcs.get(target, ("FUN_" + target, "")))
+                name_to_addr["FUN_" + target] = target
+                return "FUN_" + target
+            return m.group(1) + "__" + m.group(2).replace("~", "dtor_")
+        body = re.sub(r"\b([A-Za-z_]\w*)::(~?[A-Za-z_]\w*)", qual, body)
         body = rewrite_indirect_calls(body)
         body, frame_macros = rebuild_stack_frame(body)
+        # Ghidra partial access x._B_N_ : stores, then reads
+        body = re.sub(r"\b([A-Za-z_]\w*)\._(\d+)_(\d+)_\s*=\s*([^;=][^;]*);", r"GH_SETPART(\1,\2,\3,\4);", body)
+        body = re.sub(r"\b([A-Za-z_]\w*)\._(\d+)_(\d+)_", r"GH_PART(\1,\2,\3)", body)
+        brace = body.find("{")
+        if brace >= 0:
+            body = body[:brace] + wrap_float_args(body[brace:], fmask)
 
         # globals
         macros = {}
@@ -418,8 +651,37 @@ def main():
             nm = mo.group(1)
             if nm in name_to_addr and nm != name:
                 referenced.add(nm)
+            elif "__" in nm and nm.replace("__", "::", 1) in name_to_addr:
+                referenced.add(nm.replace("__", "::", 1))
         referenced.add(name)
 
+        # string labels whose text is not an identifier (s_Can't_open_"%s"_005700d4): plain address
+        body = re.sub(r"\bs_([^\s,;]*?)_([0-9a-f]{8})(?![0-9a-fA-F_])",
+                      lambda m: m.group(0) if re.fullmatch(r"\w*", m.group(1)) else "((char *)0x%s)" % m.group(2),
+                      body)
+
+        # double negation printed without a space: "--(x)" is not a decrement
+        body = re.sub(r"(?<![\w)\]])--\(", "- -(", body)
+
+        # Ghidra "xRamADDRESS" globals (accesses through a constant address)
+        body = re.sub(r"\b([a-z]{1,2})Ram([0-9a-f]{8})\b",
+                      lambda m: "(*(%s *)0x%s)" % ({"c": "char", "b": "byte", "s": "short", "f": "float",
+                                                    "d": "double", "i": "int", "p": "uint32_t",
+                                                    "pu": "uint32_t", "pc": "uint32_t"}.get(m.group(1), "undefined4"),
+                                                   m.group(2)), body)
+
+        # switch on a pointer-typed value (Ghidra keeps the variable's type): integer cases
+        if re.search(r"\bcase \([\w ]+\*+\)", body):
+            body = re.sub(r"\bcase \([\w ]+\*+\)(-?(?:0x[0-9a-fA-F]+|\d+))\s*:", r"case \1:", body)
+            body = re.sub(r"\bswitch\((\w+)\)", r"switch((uintptr_t)(\1))", body)
+
+        # opaque papy types are 1-byte structs in Ghidra: pointer arithmetic on them is in bytes
+        body = BYTE_TYPES_RE.sub(r"\1_b", body)
+
+        for rx_, rep_ in patches.get(name, []):
+            body, nsub = rx_.subn(lambda m, r=rep_: r, body)
+            if nsub == 0:
+                print("warning: patch for %s did not apply: %s" % (name, rx_.pattern), file=sys.stderr)
         out_c.append("/* %s @ %s */\n" % (name, a))
         for g in sorted(macros):
             out_c.append(macros[g] + "\n")
@@ -438,11 +700,15 @@ def main():
     for nm in sorted(referenced):
         ad = name_to_addr[nm]
         sig = protos.get(ad)
+        if sig and nm.startswith("FUN_") and not re.search(r"\b" + nm + r"\b", sig):
+            sig = re.sub(r"\b[A-Za-z_][\w:]*\s*\(", nm + "(", sig, count=1)
         s2 = sanitize_signature(sig) if sig else None
         if not s2:
             s2 = "undefined4 %s()" % nm
         # names that clash with C library symbols are prefixed by the CRT shim
-        proto_lines.append(s2 + ";\n")
+        if "::" in nm and nm in translated_names:
+            pass
+        proto_lines.append(BYTE_TYPES_RE.sub(r"\1_b", s2) + ";\n")
         if nm not in translated_names and nm not in overridden:
             missing.append((ad, nm, s2))
 

@@ -173,6 +173,9 @@ int taskGetRate(void) { return PSYS_TICK_RATE; }
 int getBGCount(void) { return g_bg_count; }
 int getSVCount(void) { return g_bg_count; }
 bool inBackground(void) { return true; }
+bool inForeground(void) { return false; }
+bool inServer(void) { return false; }
+int getIntCount(void) { return g_bg_count; }
 void psys_tick(void) { g_bg_count++; }
 
 /* ---- random numbers (psys rnd*, seed kept in game memory as in the original) ------------- */

@@ -134,7 +134,7 @@ public class ExportDecompC extends GhidraScript {
             int n = nextTok(j);
             if (n < 0) return j;
             String nt = text(n);
-            if (nt.equals("[") || (nt.equals("(") && !text(j).equals(")") ) || (nt.equals("(") && toks.get(j) instanceof ClangFuncNameToken)) {
+            if (nt.equals("[") || nt.equals("(")) {
                 j = matchClose(n);
             } else if (nt.equals("->") || nt.equals(".")) {
                 j = nextTok(n);
@@ -149,6 +149,59 @@ public class ExportDecompC extends GhidraScript {
         int k = nextTok(j);
         while (k >= 0 && text(k).equals("*")) k = nextTok(k);
         return k >= 0 && text(k).equals(")");
+    }
+
+    static boolean isConv(PcodeOp o) {
+        return o != null && (o.getOpcode() == PcodeOp.FLOAT_INT2FLOAT || o.getOpcode() == PcodeOp.FLOAT_FLOAT2FLOAT);
+    }
+
+    /** Is the cast "(float)operand" at token i a numeric conversion (INT2FLOAT) rather than a
+     *  reinterpretation? Looks at the operand tokens, then at the operators around the cast:
+     *  the op consuming the cast result has an input defined by INT2FLOAT when it is numeric. */
+    boolean castIsNumeric(int i, int opStart, int opEnd) {
+        for (int j = opStart; j <= opEnd; j++) {
+            ClangNode m = toks.get(j);
+            if (m instanceof ClangToken && isConv(((ClangToken) m).getPcodeOp())) return true;
+        }
+        int before = -1;
+        for (int j = i - 1; j >= 0; j--) {
+            if (!empty(j) && !(toks.get(j) instanceof ClangBreak)) { before = j; break; }
+        }
+        int after = nextTok(opEnd);
+        for (int j : new int[]{after, before}) {
+            if (j < 0 || !(toks.get(j) instanceof ClangToken)) continue;
+            PcodeOp p = ((ClangToken) toks.get(j)).getPcodeOp();
+            if (p == null) continue;
+            if (p.getOpcode() == PcodeOp.FLOAT_INT2FLOAT) return true;
+            if (p.getOpcode() == PcodeOp.CAST || p.getOpcode() == PcodeOp.COPY) continue;
+            for (int k = 0; k < p.getNumInputs(); k++) {
+                Varnode v = p.getInput(k);
+                PcodeOp d = (v != null) ? v.getDef() : null;
+                if (d == null) continue;
+                if (d.getOpcode() == PcodeOp.FLOAT_INT2FLOAT) return true;
+                // look through one widening (float -> float10)
+                if (d.getOpcode() == PcodeOp.FLOAT_FLOAT2FLOAT && d.getInput(0).getDef() != null
+                        && d.getInput(0).getDef().getOpcode() == PcodeOp.FLOAT_INT2FLOAT) return true;
+            }
+        }
+        return false;
+    }
+
+    /** True if the tokens s..e contain a floating-point operation or a float-typed variable. */
+    boolean operandHasFloat(int s, int e) {
+        for (int j = s; j <= e; j++) {
+            ClangNode m = toks.get(j);
+            if (!(m instanceof ClangToken)) continue;
+            PcodeOp o = ((ClangToken) m).getPcodeOp();
+            if (o != null && opResultClass(o) == C_FLOAT) return true;
+            if (m instanceof ClangVariableToken) {
+                HighVariable hv = ((ClangVariableToken) m).getHighVariable();
+                if (hv != null && typeClass(hv.getDataType()) == C_FLOAT) return true;
+            }
+            String t = ((ClangToken) m).getText();
+            if (m instanceof ClangTypeToken && (t.equals("float") || t.equals("double") || t.equals("float10"))) return true;
+        }
+        return false;
     }
 
     void wrap(int s, int e, String macro) {
@@ -180,30 +233,27 @@ public class ExportDecompC extends GhidraScript {
                 if (opStart < 0) continue;
                 int opEnd = exprEnd(opStart);
                 if (!ptr && (tn.equals("float") || tn.equals("double"))) {
-                    boolean numeric = false;
-                    for (int j = opStart; j <= opEnd; j++) {
-                        PcodeOp o = (toks.get(j) instanceof ClangToken) ? ((ClangToken) toks.get(j)).getPcodeOp() : null;
-                        if (o != null && (o.getOpcode() == PcodeOp.FLOAT_INT2FLOAT || o.getOpcode() == PcodeOp.FLOAT_FLOAT2FLOAT)) { numeric = true; break; }
-                    }
+                    boolean numeric = castIsNumeric(i, opStart, opEnd);
                     if (!numeric) {
                         // drop the cast tokens, wrap the operand
                         for (int j = i; j <= close; j++) replace.put(j, "");
                         wrap(opStart, opEnd, tn.equals("double") ? "GH_RD" : "GH_RF");
                     }
+                } else if (ptr && operandHasFloat(opStart, opEnd)) {
+                    // float bits reinterpreted as a pointer: keep the cast, pass the bits
+                    wrap(opStart, opEnd, "GH_TB");
                 } else if (!ptr && (tn.equals("int") || tn.equals("uint") || tn.equals("undefined4")
                         || tn.equals("long") || tn.equals("ulong") || tn.equals("dword"))) {
-                    // float -> int same-size reinterpretation (CAST of a float-class operand)
+                    // MSVC converts float->int through __ftol, so an integer cast of a float-valued
+                    // operand in Ghidra's C is a bit reinterpretation (unless it is an explicit trunc).
+                    boolean trunc = false;
                     for (int j = opStart; j <= opEnd; j++) {
-                        ClangNode m = toks.get(j);
-                        if (m instanceof ClangVariableToken && ((ClangToken) m).getPcodeOp() != null
-                                && ((ClangToken) m).getPcodeOp().getOpcode() == PcodeOp.CAST) {
-                            HighVariable hv = ((ClangVariableToken) m).getHighVariable();
-                            if (hv != null && typeClass(hv.getDataType()) == C_FLOAT && hv.getSize() == 4 && opEnd == j) {
-                                for (int q = i; q <= close; q++) replace.put(q, "");
-                                wrap(opStart, opEnd, "GH_TB");
-                            }
-                            break;
-                        }
+                        PcodeOp o = (toks.get(j) instanceof ClangToken) ? ((ClangToken) toks.get(j)).getPcodeOp() : null;
+                        if (o != null && (o.getOpcode() == PcodeOp.FLOAT_TRUNC || o.getOpcode() == PcodeOp.FLOAT_ROUND)) { trunc = true; break; }
+                    }
+                    if (!trunc && operandHasFloat(opStart, opEnd)) {
+                        for (int q = i; q <= close; q++) replace.put(q, "");
+                        wrap(opStart, opEnd, "GH_TB");
                     }
                 }
                 continue;
