@@ -12,6 +12,7 @@
 #include "core/fs.h"
 #include "sim_gen.c.protos.h"
 #include "simlink.h"
+#include "diff/diff.h"
 
 #include <fcntl.h>
 #include <setjmp.h>
@@ -146,6 +147,13 @@ static void run_static_ctors(void)
         }
     }
     printf("static constructors: %d run, %d skipped\n", run, skipped);
+}
+
+void diff_boot(void)
+{
+    static int done;
+    if (!done++)
+        run_static_ctors();
 }
 
 /* Load a GPL setup file (PIFF 'STGP') into a setup object with the original parser
@@ -515,8 +523,18 @@ int main(int argc, char **argv)
                          i + 4 < argc ? argv[i + 4] : NULL);
     if (i + 3 < argc && !strcmp(argv[i], "serve"))
         return cmd_serve(argv[i + 1], atoi(argv[i + 2]), argv[i + 3], i + 4 < argc ? argv[i + 4] : NULL);
+    if (i + 1 < argc && !strcmp(argv[i], "diff")) {
+#define DIFF_DISPATCH(name)                                  \
+        if (!strcmp(argv[i + 1], #name))                     \
+            return diff_##name(argc - i - 1, argv + i + 1);
+        DIFF_TESTS(DIFF_DISPATCH)
+#undef DIFF_DISPATCH
+        fprintf(stderr, "unknown diff test %s\n", argv[i + 1]);
+        return 2;
+    }
     fprintf(stderr, "usage: gplsim [--root DIR] trk <track>\n"
                     "       gplsim [--root DIR] drive <track> <car type> <ticks> [setup file]\n"
-                    "       gplsim [--root DIR] serve <track> <car type> <link file> [setup file]\n");
+                    "       gplsim [--root DIR] serve <track> <car type> <link file> [setup file]\n"
+                    "       gplsim [--root DIR] diff <test> [args]   (tests: see diff/diff.h)\n");
     return 2;
 }

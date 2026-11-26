@@ -33,6 +33,14 @@ add_library(simfix STATIC ${FIX_SOURCES} fix/empty.c)
 target_compile_options(simfix PRIVATE -fpermissive -Wall -Wno-unused-parameter)
 target_include_directories(simfix PRIVATE . gen ${ROOT}/src)
 
-add_executable(gplsim main.c)
+# Clean simulation (src/race), built 32-bit so the differential tests can call it next to the
+# translated original (gplsim diff <name>).
+file(GLOB RACE_SOURCES CONFIGURE_DEPENDS ${ROOT}/src/race/*.c)
+add_library(simrace STATIC ${RACE_SOURCES})
+target_include_directories(simrace PUBLIC ${ROOT}/src)
+target_compile_options(simrace PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+file(GLOB DIFF_SOURCES CONFIGURE_DEPENDS diff/*.c)
+add_executable(gplsim main.c ${DIFF_SOURCES})
 target_include_directories(gplsim PRIVATE . gen ${ROOT}/src)
-target_link_libraries(gplsim PRIVATE -Wl,--start-group simgen simfix simrt -Wl,--end-group m)
+target_link_libraries(gplsim PRIVATE -Wl,--start-group simgen simfix simrt simrace -Wl,--end-group m)

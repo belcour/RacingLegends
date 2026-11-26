@@ -31,6 +31,25 @@ target_include_directories(gplcore PUBLIC src)
 target_link_libraries(gplcore PUBLIC m)
 set_source_files_properties(src/third_party/stb_impl.c PROPERTIES COMPILE_OPTIONS "-w")
 
+# Clean, portable simulation (docs/SIM_DESIGN.md). No SDL/Vulkan; also built into the i386
+# oracle harness (src/sim) for differential tests.
+file(GLOB GPLRACE_SOURCES CONFIGURE_DEPENDS src/race/*.c)
+add_library(gplrace STATIC ${GPLRACE_SOURCES})
+target_link_libraries(gplrace PUBLIC gplcore)
+
+# Tests: one executable per tests/**/test_*.c. Tests needing game data read GPL_DIR and exit
+# with 77 (skipped) when it is not set.
+enable_testing()
+file(GLOB_RECURSE GPL_TESTS CONFIGURE_DEPENDS tests/test_*.c)
+foreach(src ${GPL_TESTS})
+  get_filename_component(name ${src} NAME_WE)
+  add_executable(${name} ${src})
+  target_include_directories(${name} PRIVATE tests)
+  target_link_libraries(${name} PRIVATE gplrace)
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
+
 # Shaders -> SPIR-V as C initializer lists, included by the renderer.
 set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
