@@ -4,6 +4,7 @@
 /re/ghidra_proj/
 /re/out/
 /build/
+/build-*/
 /out/
 # generated translation output is reproducible from re/out (derived from gpl.exe)
 /src/sim/gen/

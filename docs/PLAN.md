@@ -29,7 +29,7 @@ the user's original game data and contains no original code or assets. See
 | M2 ✅ | Vulkan renderer + viewer | SDL3 window, Vulkan device, texture/mip upload, the 8 poly types, fog, 2D blits. `gplview` free-camera track and car viewer (2D blits, sprites (op 03), colormap colours, per-car texture slots still to do) |
 | M3 | Track model | Track geometry/sections, surface types, `.lp` racing lines, cameras (`.cam`), trackside objects |
 | M4 | Replay playback | Parse `.rpy`, play back car positions on the track. Exercises the track model and car rendering with no physics needed |
-| M5 | Physics | Car model (`.ini`/`.pbf` car data, tyres, suspension, engine, gearbox), fixed timestep loop. **Differential tests**: original-vs-port results on recorded inputs |
+| M5 | Physics | Car model (`.ini`/`.pbf` car data, tyres, suspension, engine, gearbox), fixed timestep loop. **Differential tests**: original-vs-port results on recorded inputs. In progress: clean rewrite in `src/race/` (`docs/SIM_DESIGN.md`) with a classic profile (original, oracle-tested) and an opt-in extended profile (higher step rates, new dynamics from the realism roadmap); `gplsim diff <module>` harness |
 | M6 | Input & driving | Keyboard/joystick/wheel via SDL3, force feedback via SDL haptics. First playable lap |
 | M7 | AI & race logic | AI drivers on `.lp` lines, race weekend flow, flags, pits, damage |
 | M8 | Front-end | Layout/widget toolkit, all menus, player profiles, setups, seasons |
@@ -40,10 +40,11 @@ the user's original game data and contains no original code or assets. See
 
 ## Differential testing
 
-To prove fidelity in M5 and later, a small **32-bit test harness** (`tests/oracle/`) maps the
-original `gpl.exe` code into memory (fixed base 0x400000) and calls individual original
-functions with controlled inputs, without running the game. Then it compares the results with
-the reimplemented function. It is used only during development and never ships.
+To prove fidelity in M5 and later, the **32-bit bootstrap host** doubles as the test harness:
+`gplsim diff <name>` (`src/sim/diff/`) maps the original `gpl.exe` image (fixed base 0x400000),
+calls individual translated original functions with controlled inputs, and compares the results
+with the clean `src/race/` code compiled into the same process. It is used only during
+development and never ships.
 
 ## Strategy: bootstrap, then reimplement
 

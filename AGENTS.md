@@ -9,6 +9,7 @@ live, and how to build, run, and verify changes. Deeper references:
 | `docs/ARCHITECTURE.md` | Touching asset formats, 3DO/PRIM, the renderer interface, or original binary layout |
 | `docs/RE_WORKFLOW.md` | Looking anything up in the original `gpl.exe` (Ghidra exports, decomp→C pipeline) |
 | `docs/MODERNIZATION.md` | Working on rendering, input/force feedback, audio, platforms, or anything "modern" |
+| `docs/SIM_DESIGN.md` | Working on the clean simulation in `src/race/` (profiles, rate independence, modules, realism roadmap) |
 
 ## 1. Mission
 
@@ -70,8 +71,12 @@ src/scene/            objdraw: PRIM display-list interpreter → world-space tri
 src/render/           vkr: Vulkan 1.3 deferred renderer (visibility buffer → G-buffer → shading;
                       docs/MODERNIZATION.md §3), shaders in /shaders
 src/platform/         (empty) SDL3 window/input/haptics/audio glue goes here
+src/race/             clean, portable simulation (gplrace): multibody, tyres, engine, driveline,
+                      controls, setups, car assembly (docs/SIM_DESIGN.md)
 src/sim/              dev-only bootstrap: i386 runtime for decompiler-translated code (see §6)
 src/third_party/      vendored single-header libs (stb_image_write)
+src/sim/diff/         differential tests: src/race vs the translated original (gplsim diff <name>)
+tests/                CTest tests, one executable per test_*.c (tests/test.h helpers)
 tools-src/            gpltool (asset CLI), gplview (track/car viewer)
 shaders/              GLSL → SPIR-V at build time (glslc), embedded as C arrays
 re/ghidra_scripts/    Ghidra headless scripts (ours)
@@ -186,9 +191,12 @@ Rules:
 
 ## 7. Verifying changes
 
-There is no automated test suite yet. Until one exists:
-
-* **Always**: `cmake --build build` with no new warnings.
+* **Always**: `cmake --build build` with no new warnings, and `ctest --test-dir build` passes
+  (tests needing game data skip unless `GPL_DIR` is set).
+* **Clean simulation** (`src/race/`): unit tests in `tests/race/`, plus the differential test of
+  the module against the translated original: `gplsim --root .. diff <name>` (build the i386
+  harness with `cmake -S src/sim -B build/sim32 && cmake --build build/sim32`). Quote the
+  reported max deviations in the commit message.
 * **Assets/scene**: run the relevant `gpltool` command on several tracks/cars, including a
   mod carset/track from `..` (they stress odd files). Check nothing crashes or regresses.
 * **Renderer**: capture before/after PNGs at a fixed `--pos/--look` and compare them. Run
