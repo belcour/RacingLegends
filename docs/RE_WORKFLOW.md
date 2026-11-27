@@ -155,6 +155,17 @@ portable code (`src/race/`, …), which is what ships. To grow the bootstrap, ad
 saying what they are), regenerate, then work through `sim_gen.c.missing.txt` and any stubs
 that fire at runtime.
 
+**Pitfall: values kept on the x87 stack.** Ghidra shows an operand that the original keeps in
+an FPU register across a call (typically `__ftol`) as `extraout_ST0`/`extraout_ST1`, which the
+translation turns into uninitialised locals. Known cases, both found by `gplsim diff engine`:
+`FUN_0049f680` (drivetrain projection) loads its clutch argument and keeps it on the stack
+across `ftol(gear)`, and `FUN_004a0ba0` (LSD capacity) computes `c < 0.9f ? τc : τe + τc`
+before `ftol(gear)`, which the translation turns into a product of uninitialised values. The
+running bootstrap then builds wrong drivetrain matrices (max deviation 2.3) and LSD capacities
+(up to 2125 N·m off) without them. Such functions need hand-written replacements in
+`src/sim/fix/` (these two: `src/sim/fix/driveline_fix.c`); grep the translation for
+`extraout_ST` when a diff test disagrees.
+
 ## 7. Turning understanding into clean code
 
 1. Find the function cluster, read it in `gpl_all.c`, and rename things in your notes
