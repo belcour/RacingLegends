@@ -59,6 +59,14 @@ The original hard-codes its rates in several places. In `src/race/`:
 * Integration is the original's scheme: Heun predictor/corrector on positions and spatial
   momenta, with the force evaluation at the corrected state reused as the next step's start
   ("first same as last").
+* **The original is first order for articulated bodies.** Its corrector projects the step-start
+  momenta onto the joints of the corrected configuration, so the velocity-product term of the
+  generalised momenta only sees the start velocities (a single free body stays second order).
+  Classic keeps this. The extended profile has `MBSystem.second_order_carry` (default on in
+  extended, off in classic): the corrector adds (J_c − J_0)ᵀ·y with y = ½·M·(v_p − v_0) −
+  ½·dt·F_0, turning that term into a trapezoid. Measured on a chassis + spinning wheel + sprung
+  hub (`test_mbody`): error at 1/1152 s drops from 0.155 to 0.005, and halving dt divides it by
+  4.1–4.2 instead of 2.0.
 
 ## 4. Module layout
 
