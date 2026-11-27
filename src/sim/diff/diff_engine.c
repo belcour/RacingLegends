@@ -28,6 +28,10 @@
 #include "psys.h"
 #include "sim_gen.c.protos.h"
 
+/* hand-corrected in fix/driveline_fix.c (not in the generated prototypes) */
+void FUN_0049f680(int param_1);
+void FUN_004a0ba0(undefined4 *param_1);
+
 #include "race/controls.h"
 #include "race/driveline.h"
 #include "race/engine.h"
@@ -412,8 +416,8 @@ static int part_driveline(long cases)
     DiffStat st[] = {{"projection P[i][j]", 0, 0, 1e-5, 0, 0},
                      {"coulomb", 0, 0, 0, 0, 0},
                      {"lsd capacity N·m", 0, 0, 1e-3, 0, 0},
-                     {"info: translated 49f680", 0, 0, 1e-5, 0, 0},
-                     {"info: translated 4a0ba0", 0, 0, 1e-3, 0, 0}};
+                     {"bootstrap 49f680 (fix/)", 0, 0, 1e-5, 0, 0},
+                     {"bootstrap 4a0ba0 (fix/)", 0, 0, 1e-3, 0, 0}};
     /* fake bodies: +0x178 → Ixx cell, +0x194 → Iyy cell */
     uint8_t *bodies = gmem_alloc(4 * 0x200);
     float *cells = gmem_alloc(64 * 4);
@@ -485,11 +489,9 @@ static int part_driveline(long cases)
         diff_stat_add(&st[4], c, ref_lsd(tc, te, cl, g), out);
     }
     printf("(e, f) driveline: %ld projection matrices (8 gears × 5 clutch values); oracle = the\n"
-           "    decompilation with the lost x87 operands restored (the 'info' lines show the\n"
-           "    translated functions, which read uninitialised extraout_ST values)\n", n);
-    int bad = diff_stat_report(st, 3);
-    diff_stat_report(st + 3, 2);
-    return bad;
+           "    decompilation with the lost x87 operands restored; the 'bootstrap' lines check the\n"
+           "    hand-corrected versions in src/sim/fix/driveline_fix.c)\n", n);
+    return diff_stat_report(st, 5);
 }
 
 /* ------------------------------------------------------------------ (g) controls */
