@@ -89,6 +89,10 @@ target_link_libraries(gplrender PUBLIC gplcore PkgConfig::SDL3 Vulkan::Vulkan)
 add_executable(gpltool tools-src/gpltool.c)
 target_link_libraries(gpltool PRIVATE gplcore)
 
+# Headless clean-simulation runner (flat plane, scripted driver).
+add_executable(gplcar tools-src/gplcar.c)
+target_link_libraries(gplcar PRIVATE gplrace)
+
 add_executable(gplview tools-src/gplview.c)
 target_link_libraries(gplview PRIVATE gplrender)
 

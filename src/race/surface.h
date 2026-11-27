@@ -22,9 +22,15 @@ typedef struct RacePlane {
  * is then not in contact). `hint` is caller-owned per-wheel state for incremental lookups. */
 typedef bool (*RaceSurfaceFn)(void *user, RV3 p, int *hint, RacePlane *out);
 
+/* Optional: every surface touching the region around p (the original's collision system can hand
+ * a wheel two or more contacts in one evaluation, e.g. across a strip seam, and runs the wheel
+ * block once per contact). Writes up to `max` planes, returns how many. */
+typedef int (*RaceSurfaceMultiFn)(void *user, RV3 p, int *hint, RacePlane *out, int max);
+
 typedef struct RaceSurface {
     RaceSurfaceFn query;
     void *user;
+    RaceSurfaceMultiFn query_multi; /* used instead of query when set (may be NULL) */
 } RaceSurface;
 
 /* A flat infinite plane z = height of one kind (tests and the headless tool). */
