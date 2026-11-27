@@ -48,6 +48,17 @@ gpltool 3do daytona.3do out.obj tracks/daytona/daytona.dat  # run PRIM, export O
 
 Paths are game-relative, and each component is matched case-insensitively.
 
+## Clean simulation (headless)
+
+```sh
+gplcar                                   # Lotus on a flat plane, classic profile (36 Hz / 288 Hz)
+gplcar --extended 144 1152               # extended profile: 144 Hz ticks, 1152 Hz physics
+gplcar --extended 144 1152 --carry original --throttle 0.5 --steer 0.1 --time 20
+```
+
+Scripted driver: idle, first gear, throttle with auto-shift, brake. Needs no game data. See
+`docs/SIM_DESIGN.md` for the profiles.
+
 ## Reverse-engineering setup
 
 `tools/` (git-ignored) holds a portable JDK 25 and Ghidra 12.2. To regenerate the

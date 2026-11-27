@@ -347,8 +347,8 @@ Each element adds a wrench to a body's accumulator (+0x39c) and subtracts X·f f
 2. external collision wrench from the pose object (+0x158/+0x164, `FUN_004a0020`/`FUN_004a14f0`);
 3. gravity m·(0, 0, −9.80665) (0x55d0d0) rotated into the joint frame, on chassis, fuel, both
    front hubs and both rear wheels (`FUN_0049fd80`); head, front wheels and shafts get none
-   (TODO(verify): whether `FUN_004a4d50`'s m·9.8 also reaches the player through the collision
-   proxy);
+   (`FUN_004a4d50`'s m·9.8 does not reach the player through the collision proxy in gplsim's
+   setup: the external wrench stayed 0 in diff car; TODO(verify) in the full game);
 4. aero `FUN_0049fe30`;
 5. front anti-roll bar, LF and RF spring/damper, rear anti-roll bar, LR and RR spring/damper;
 6. engine torque (`FUN_004a03a0` → native `FUN_004a0460`), gearbox drag `FUN_004a0490`, clutch
@@ -817,6 +817,22 @@ start weight (0x488d70) = (fuel_gal/0.3524 + m + 77)·2.205 lb.
   the collision shapes, +0xe0 physics pose).
 * **Setups.** Without a setup file the car's default setup is used (`FUN_004889c0`); derived
   values are computed at placement (`FUN_00489f70`).
+* **No aero in gplsim (yet).** The air speed at car +0x4f8 is written by the per-tick car update,
+  which gplsim does not call, so it stays 0: no drag, and tyre/engine cooling see zero speed.
+  `gplsim diff car` sets it to |v| every tick for both cars. TODO: call the update or set it.
+* **Placement.** The original drops the chassis from 0.5 m above the track with all suspension
+  coordinates 0 (`FUN_004a1c10` → `FUN_004a1de0`). The clean `car_init` starts from the static
+  solution and settles 2 s instead (Lotus chassis z 0.3032 m on a flat plane).
+* **Contacts per wheel.** The collision system can report two contacts for one wheel in one
+  stage (seen 1285 times in a 360-tick Daytona run, braking over a seam); the tyre block runs
+  for each, and the second resets the per-step tyre values the thermal model reads
+  (`RaceSurface.query_multi` in the clean car). The external collision wrench (+0x158/+0x164)
+  stayed 0 for the player car in that run (no gravity through the collision proxy, resolving the
+  TODO under "Applied forces" for gplsim's setup).
+* **Neutral coasting oscillates at 288 Hz.** With the 6 m/s slip floor, the rear-wheel spin mode
+  settles into a step-to-step alternation (≈ ±1500 N per rear tyre, ≈ 600 N mean drag at
+  10 m/s); the clean car reproduces it and it disappears at 4× the step rate. Faithful, but a
+  large classic-vs-extended difference (diff car; TODO: own diff case).
 
 ## Game data layout expected
 

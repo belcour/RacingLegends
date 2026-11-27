@@ -86,7 +86,8 @@ oracle harness (`gplsim diff`). Ownership notes and on-disk/original layouts go 
 | `tyre.[ch]` | tyre force law, thermal model, surface materials, wheel contact geometry | 0x4ab2e0, 0x4abbf0, 0x49da40 |
 | `mbody.[ch]` | generic articulated multibody (momentum ABA, Heun) | 0x4af000–0x4b4fff |
 | `car.[ch]` | assembles one car: bodies, force elements, drivetrain, contacts; `car_step(dt)` | 0x49e990, 0x49fcf0, 0x4a4a20 |
-| `sim.[ch]` | profiles, tick/step scheduler, control sampling, snapshots for interpolation | – |
+| `sim.[ch]` | profiles, tick/step scheduler, integer slow clock, snapshots for interpolation | – |
+| `options.h` | `RaceModelOptions`: extended-profile model switches (zero = classic) | – |
 | `surface.h` | road query interface (plane + surface kind at a point) | 0x4708e0 |
 
 The road is an interface (`surface.h`) so the car can run on a flat test plane, on the clean
@@ -122,7 +123,22 @@ whole-car differential tests.
 * Per `AGENTS.md` §2, commits that claim fidelity say which test shows it and with what
   deviation.
 
-## 7. Realism roadmap (extended profile)
+## 7. Status (2026-11-27)
+
+All modules above exist and pass their unit tests and differential tests. The whole car
+(`gplsim diff car`, Lotus at Daytona, contact planes recorded from the original) matches the
+original per tick at float-rounding level (position 1.8e-4 m at ~600 m, engine 5e-7 relative)
+and stays within 5e-4 m over 250 free-running ticks on the original's inputs. Not yet done:
+the clean car on the clean track model (M3), collisions with walls and cars, slipstream sources,
+damage events, gpldrive on the clean simulation (simlink at the extended tick rate).
+
+Rate findings: classic vs 4× steps differ by 2 cm over 2 s of cornering (error against a 16×
+reference 2.5 cm at 1×, 0.45 cm at 4×). In the whole car the second-order carry-over changes
+little (0.07 %): tyre and friction step-size effects dominate. Neutral coasting at 288 Hz shows a
+step-to-step rear-wheel oscillation (≈600 N mean drag) that vanishes at 4× (ARCHITECTURE.md,
+"Bootstrap wiring").
+
+## 8. Realism roadmap (extended profile)
 
 Ranked by impact on a 1967 F1 car against cost. Sources: research notes (2026-11) summarised
 here; numbers marked *est* are engineering estimates that need a primary source.

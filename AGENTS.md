@@ -77,7 +77,8 @@ src/sim/              dev-only bootstrap: i386 runtime for decompiler-translated
 src/third_party/      vendored single-header libs (stb_image_write)
 src/sim/diff/         differential tests: src/race vs the translated original (gplsim diff <name>)
 tests/                CTest tests, one executable per test_*.c (tests/test.h helpers)
-tools-src/            gpltool (asset CLI), gplview (track/car viewer)
+tools-src/            gpltool (asset CLI), gplview (track/car viewer), gpldrive (drive the
+                      bootstrap), gplcar (headless clean-simulation runner)
 shaders/              GLSL → SPIR-V at build time (glslc), embedded as C arrays
 re/ghidra_scripts/    Ghidra headless scripts (ours)
 re/tools/             decomp2c.py (decompiler output → i386 C), gen_sim.py (regenerate src/sim/gen), reexport.sh
