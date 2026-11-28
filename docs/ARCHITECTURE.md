@@ -729,7 +729,8 @@ Clean versions: `src/race/driveline.c`, `src/race/controls.c` (diff-tested with 
   the velocity. Vair = car+0x4f8, reduced by the slipstream.
 * **Slipstream** (`FUN_004aadb0`, player only; cars within 64.5 m along the track and
   |Δlat| < 1.9035 m): wake length Lw = 4.3 + 0.0037160495·v²; longitudinal factor (g − 2.15)/2.15
-  for 2.15 ≤ g < 4.3, (Lw² − (g − 4.3)²)/Lw² for 4.3 ≤ g ≤ Lw (TODO(verify): Lw vs 4.3 + Lw);
+  for 2.15 ≤ g < 4.3, (Lw² − (g − 4.3)²)/Lw² for 4.3 ≤ g ≤ Lw (Lw = 4.3 + 0.0037160495·v²,
+  disassembly; gaps from 0x464140 at x87 precision, `src/sim/fix/extraout_fix.c`);
   lateral 1 − (d/1.9035)²; cars ahead ΔV += V_lead·s·0.15625 (Σs ≤ 1.2), cars behind
   ΔV += V_self·s'·0.078125 (Σs' ≤ 0.15); Vair = max(0, |v| − ΔV). A full tow cuts drag ≈34 %.
 * **Head** (`FUN_004a0c10`): 3-axis spring/damper tables (x0 −0.2, 1/dx 25, n 9; K 0x55d128:
