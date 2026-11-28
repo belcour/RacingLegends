@@ -17,7 +17,10 @@
     X(engine)         \
     X(setup)          \
     X(mbody)          \
-    X(car)
+    X(car)            \
+    X(track)          \
+    X(collide)        \
+    X(damage)
 
 #define DIFF_DECLARE(name) int diff_##name(int argc, char **argv);
 DIFF_TESTS(DIFF_DECLARE)
