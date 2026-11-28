@@ -111,6 +111,7 @@ void race_sim_tick(RaceSim *sim, const ControlsInput *in, const ControlsGates *g
         car_slow_update(sim->car, 1.0 / c->slow_hz);
         sim->slow_runs++;
     }
+    car_damage_update(sim->car, c->tick_hz); /* FUN_0044fac0 */
     sim->prev = sim->cur;
     car_view(sim->car, &sim->cur);
 }

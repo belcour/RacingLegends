@@ -24,6 +24,7 @@
 
 #include "race/carspec.h"
 #include "race/controls.h"
+#include "race/damage.h"
 #include "race/driveline.h"
 #include "race/engine.h"
 #include "race/mbody.h"
@@ -56,8 +57,29 @@ typedef struct CarInit {
     int grip_class;           /* car +0x2fc, FUN_0046dc50 param 2: tyre μ class (0x55d330..) and
                                  brake torque scaling. gplsim passes 0. TODO(verify): the game's
                                  value for the 1967 carset */
-    double engine_failures;   /* option 0x5f8e88: failure multiplier 0, 0.15, 0.6 or 1.0 */
+    double engine_failures;   /* option 0x5f8e88, the damage level 0, 0.15, 0.6 or 1.0 (default
+                                 1.0 in the game): scales random engine failures AND impact damage
+                                 (race/damage.h); 0 = indestructible */
+    /* Added by the world/damage engineer (zero = the player's car, as before): */
+    bool non_player;          /* not the player: no failure rolls (FUN_0049b8e0), no extra
+                                 suspension roll (FUN_004507e0) and no suspension hooks
+                                 (FUN_00450150) — the original's rules for the player only */
 } CarInit;
+
+/* One impact on this car, as the collision code records it (FUN_00450550). The car keeps the
+ * largest impact per shape and tick; wheel contacts generate their own (shapes 0..3). */
+typedef struct CarImpact {
+    int shape;          /* collision shape id of this car (0..3 are the wheels; others free) */
+    double magnitude;   /* impact value (wheel contacts: |Fy| + 0.25·|Fx|, N) */
+    RV3 point;          /* contact point, world */
+    RV3 normal;         /* unit contact normal, world */
+    bool tyre;          /* the shape is a tyre (kind 0x11) or the contact touched the rim: corner
+                           (wheel/suspension) damage applies (FUN_00450690) */
+    int region;         /* hit region 0..9 (FUN_004504b0), −1 = derive from the point */
+} CarImpact;
+
+#define CAR_MAX_IMPACTS 16   /* impact slots per tick (shapes) */
+#define CAR_MAX_SUSP_EVENTS 16 /* 0x5f8b88 queue length */
 
 /* Collision wrench hook (walls, other cars; the original reads it from the pose object's force
  * +0x158 and torque +0x164, FUN_004a0020/FUN_004a14f0): world force and world torque about the
@@ -114,9 +136,25 @@ typedef struct Car {
 
     /* powertrain */
     Engine engine;                /* car +0xc */
-    EngineDamage damage;          /* engine damage inputs (no damage model yet) */
-    double failure_scale;         /* 0x5f8e88 */
-    PapyRng rng;                  /* slow-clock random stream (failures) */
+    EngineDamage damage;          /* engine view of drec, refreshed before every housekeeping */
+    double failure_scale;         /* 0x5f8e88 (damage level) */
+    PapyRng rng;                  /* slow-clock random stream (failures, damage) */
+    bool player;                  /* !CarInit.non_player */
+
+    /* damage (race/damage.h) */
+    DamageRecord drec;            /* car +0x43c */
+    struct {
+        int shape, region;
+        double magnitude;
+        RV3 point, normal;
+        bool tyre;
+    } impact_slot[CAR_MAX_IMPACTS]; /* this tick's impacts, max per shape (0x5fa3a8 pool) */
+    int nimpacts;
+    struct { int corner, level; } susp_event[CAR_MAX_SUSP_EVENTS]; /* suspension level rises */
+    int nsusp_events;
+    bool damage_live;             /* false while car_init settles the car */
+    int fire_delay;               /* > 0: ticks until the fuel leak burns (car +0x430; effect) */
+    bool engine_blown;            /* engine-blown event since the last car_damage_update */
     DrivelineProjection proj;     /* 0x55d1b8, rebuilt when (clutch, gear) change */
     double proj_clutch;           /* cache 0x55d198 / 0x55d19c */
     int proj_gear;
@@ -153,6 +191,31 @@ typedef struct Car {
  * contacts/forces/corrector/commit of FUN_004a4a20's loop). car_substep() = controls_substep() +
  * this; differential tests call it with the original's input cells. */
 void car_physics_step(Car *car, const double in[CTL_INPUTS], double dt);
+
+/* car_physics_step in phases, for a world that interleaves several cars and a collision step
+ * like FUN_004a4a20 (predict all → contacts → forces all → correct all → contacts → forces all
+ * → commit all). car_physics_step = begin, forces, correct, forces, commit. */
+void car_step_begin(Car *car, const double in[CTL_INPUTS], double dt); /* inputs + predictor */
+void car_step_forces(Car *car);   /* wheel contacts + force block at the current stage */
+void car_step_correct(Car *car);  /* corrector */
+void car_step_commit(Car *car);
+/* The control part of car_substep: this step's multibody inputs. */
+void car_step_controls(Car *car, double dt, double in[CTL_INPUTS]);
+
+/* |chassis velocity| from the last readout (what the original's per-car update uses for car
+ * +0x4f8: the pose speed at the end of the previous tick). */
+double car_speed(const Car *car);
+
+/* Record an impact on this car during the physics (FUN_00450550 → FUN_00450690): keeps the
+ * maximum per shape for this tick and, when it grows on a tyre/rim shape, runs the corner damage
+ * mapping at once (FUN_004507e0). Ignored while the damage level is 0. */
+void car_impact(Car *car, const CarImpact *imp);
+
+/* Once per control tick after the physics and the slow models (FUN_0044fac0): suspension damage
+ * hooks for the tick's suspension level rises (player car, FUN_00450150), body/engine/leak damage
+ * per recorded impact (FUN_0044f630), then the impact slots are cleared. tick_rate = control
+ * ticks per second (the fire delay is counted in ticks, as the original's 12·rate). */
+void car_damage_update(Car *car, int tick_rate);
 
 /* Build and place the car at rest on the surface (wheels at their static ride height). Returns
  * false (and logs) when the type or data is unusable. */

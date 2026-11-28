@@ -86,6 +86,10 @@ static void wheel_contacts(Car *car)
                                    &planes[0]) ? 1 : 0;
         if (n > CAR_MAX_CONTACTS)
             n = CAR_MAX_CONTACTS;
+        /* a wheel that came off (level 3) has its collision shape disabled (FUN_00450cd0 sets
+         * shape +0x28). TODO(verify): +0x28 is the shape's "disabled" flag */
+        if (damage_wheel_level(&car->drec, w) == 3)
+            n = 0;
         car->ncontacts[w] = n;
         /* the collision system runs the wheel block once per contact (FUN_004708e0) */
         for (int i = 0; i < n; i++) {
@@ -98,6 +102,13 @@ static void wheel_contacts(Car *car)
             car->rr_torque[w] += o.tyre.rr_torque;
             car->impact[w] = o.impact;
             car->sparks |= o.tyre.sparks;
+            /* FUN_004708e0: an impact when hardness·m > 20000 or the rim touched (0x6dbfc4) */
+            if (car->damage_live &&
+                (tyre_surface(planes[i].kind)->hardness * o.impact > 20000.0 ||
+                 (o.impact > 0.0 && o.tyre.sparks))) {
+                CarImpact imp = {w, o.impact, o.contact, planes[i].n, true, w};
+                car_impact(car, &imp);
+            }
             if (w < 2 && o.tyre.steer_valid) /* FUN_004a4640 */
                 controls_feedback_add(&car->fb, w, o.tyre.steer_alpha, o.tyre.steer_fz,
                                       o.tyre.steer_fy, o.tyre.steer_mz);
@@ -318,7 +329,7 @@ static void forces_cb(MBSystem *s, void *user)
 
 /* ---- stepping ------------------------------------------------------------------------------ */
 
-void car_physics_step(Car *car, const double in[CTL_INPUTS], double dt)
+void car_step_begin(Car *car, const double in[CTL_INPUTS], double dt)
 {
     fix_pointers(car);
     car->dt = dt;
@@ -328,18 +339,45 @@ void car_physics_step(Car *car, const double in[CTL_INPUTS], double dt)
     mb_set_input(&car->mb, 1, in[CTL_IN_STEER_RF]);
     mb_predict(&car->mb, dt);
     after_solve(car);
+}
+
+void car_step_forces(Car *car)
+{
+    fix_pointers(car);
     eval_forces(car);                       /* contacts, FUN_004a41e0 */
-    mb_correct(&car->mb, dt);               /* FUN_004a41f0 */
+}
+
+void car_step_correct(Car *car)
+{
+    fix_pointers(car);
+    mb_correct(&car->mb, car->dt);          /* FUN_004a41f0 */
     after_solve(car);
-    eval_forces(car);                       /* contacts, FUN_004a41e0: F0 of the next step */
+}
+
+void car_step_commit(Car *car)
+{
     mb_commit(&car->mb);                    /* FUN_004a4220 */
+}
+
+void car_physics_step(Car *car, const double in[CTL_INPUTS], double dt)
+{
+    car_step_begin(car, in, dt);
+    car_step_forces(car);
+    car_step_correct(car);
+    car_step_forces(car);                   /* F0 of the next step */
+    car_step_commit(car);
+}
+
+void car_step_controls(Car *car, double dt, double in[CTL_INPUTS])
+{
+    ControlsStepCar sc = {car->readout[ST_ENGINE_RATE], car->readout[ST_LF_RATE]};
+    controls_substep(&car->controls, &car->ccfg, &sc, &car->fb, dt, in);
 }
 
 void car_substep(Car *car, double dt)
 {
-    ControlsStepCar sc = {car->readout[ST_ENGINE_RATE], car->readout[ST_LF_RATE]};
     double in[CTL_INPUTS];
-    controls_substep(&car->controls, &car->ccfg, &sc, &car->fb, dt, in);
+    car_step_controls(car, dt, in);
     car_physics_step(car, in, dt);
 }
 
@@ -347,6 +385,114 @@ static double readout_speed(const Car *car)
 {
     const double *r = car->readout;
     return sqrt(r[ST_VZ] * r[ST_VZ] + r[ST_VY] * r[ST_VY] + r[ST_VX] * r[ST_VX]);
+}
+
+double car_speed(const Car *car) { return readout_speed(car); }
+
+/* ---- damage (FUN_00450550, FUN_0044fac0) ---------------------------------------------------- */
+
+static int impact_region(const Car *car, const CarImpact *imp)
+{
+    if (imp->region >= 0)
+        return imp->region;
+    const MBBody *c = &car->mb.body[CAR_B_CHASSIS];
+    RV3 p = rm3_tmul_v(&c->rot, rv3_sub(imp->point, c->pos));
+    return damage_region_fallback(p, 0.5 * car->geo.wheel[0].origin[0],
+                                  0.5 * car->geo.wheel[2].origin[0]);
+}
+
+static DamageCar damage_car(const Car *car)
+{
+    DamageCar dc = {car->failure_scale, car->player, car->spec->durability};
+    return dc;
+}
+
+void car_impact(Car *car, const CarImpact *imp)
+{
+    if (!car->damage_live || car->failure_scale == 0.0)
+        return;
+    int k;
+    for (k = 0; k < car->nimpacts; k++)
+        if (car->impact_slot[k].shape == imp->shape)
+            break;
+    if (k == car->nimpacts) {
+        if (k == CAR_MAX_IMPACTS)
+            return; /* pool exhausted: the original drops it too */
+        car->nimpacts++;
+        car->impact_slot[k].shape = imp->shape;
+        car->impact_slot[k].magnitude = -1.0;
+    }
+    if (!(car->impact_slot[k].magnitude < imp->magnitude))
+        return;
+    car->impact_slot[k].magnitude = imp->magnitude;
+    car->impact_slot[k].point = imp->point;
+    car->impact_slot[k].normal = imp->normal;
+    car->impact_slot[k].tyre = imp->tyre;
+    int region = impact_region(car, imp);
+    car->impact_slot[k].region = region;
+    if (!imp->tyre)
+        return;
+    /* FUN_00450690 → FUN_004507e0 */
+    int corner = damage_region_corner(region);
+    if (corner < 0)
+        return;
+    const MBBody *c = &car->mb.body[CAR_B_CHASSIS];
+    DamageImpact di = {imp->magnitude, rm3_tmul_v(&c->rot, rv3_norm(imp->normal))};
+    DamageCar dc = damage_car(car);
+    int old_a, old_b;
+    if (damage_corner_impact(&car->drec, &car->rng, &dc, &di, corner, &old_a, &old_b) &&
+        damage_susp_level(&car->drec, corner) > old_b &&
+        car->nsusp_events < CAR_MAX_SUSP_EVENTS) {
+        car->susp_event[car->nsusp_events].corner = corner;
+        car->susp_event[car->nsusp_events].level = damage_susp_level(&car->drec, corner);
+        car->nsusp_events++;
+    }
+}
+
+/* FUN_0049e6c0 / FUN_0049e700 / FUN_0049e740 / FUN_0049e7b0 */
+static void apply_susp_hook(Car *car, int w, const DamageSuspHook *h)
+{
+    switch (h->part) {
+    case DAMAGE_SUSP_TOE:
+        car->ccfg.toe[w] = susp_toe_damage(car->ccfg.toe[w], h->amount, h->toe_rnd);
+        break;
+    case DAMAGE_SUSP_CAMBER:
+        car->geo.camber_cell[w] = susp_camber_damage(car->geo.camber_cell[w], h->amount);
+        break;
+    case DAMAGE_SUSP_SPRING:
+        susp_spring_damage(&car->spring[w], &car->spring_p[w], h->amount);
+        break;
+    case DAMAGE_SUSP_DAMPER:
+        susp_damper_damage(&car->damper[w], &car->damper_p[w], h->amount);
+        break;
+    }
+}
+
+void car_damage_update(Car *car, int tick_rate)
+{
+    /* FUN_00450150: what bends, for the player's car. TODO(verify): in the original the client
+     * writes the levels when it records the impact, so this test only passes for events the
+     * (local) server thread detected; here every suspension level rise bends something. */
+    for (int i = 0; i < car->nsusp_events; i++) {
+        if (!car->player)
+            break;
+        DamageSuspHook h;
+        damage_suspension_hook(&car->rng, car->susp_event[i].corner, car->susp_event[i].level,
+                               &h);
+        apply_susp_hook(car, car->susp_event[i].corner, &h);
+    }
+    car->nsusp_events = 0;
+    /* FUN_0044fac0 → FUN_0044f630 per impact record */
+    for (int k = 0; k < car->nimpacts; k++) {
+        DamageBodyOut o;
+        damage_body_impact(&car->drec, &car->rng, car->failure_scale,
+                           car->impact_slot[k].magnitude,
+                           damage_region_panel(car->impact_slot[k].region), tick_rate, &o);
+        if (o.fire_delay_ticks > 0)
+            car->fire_delay = o.fire_delay_ticks;
+        car->engine_blown |= o.engine_blown;
+    }
+    car->nimpacts = 0;
 }
 
 void car_controls_tick(Car *car, const ControlsInput *in, const ControlsGates *gates,
@@ -386,12 +532,14 @@ void car_slow_update(Car *car, double dt)
     fix_pointers(car);
     /* FUN_004a4230 */
     car->engine.air_speed = car->air_speed;     /* FUN_0049b7d0 */
-    EngineTickIn ti = {dt, true, car->failure_scale, car->damage};
+    damage_engine_inputs(&car->drec, &car->damage);
+    EngineTickIn ti = {dt, car->player, car->failure_scale, car->damage};
     engine_tick(&car->engine, &ti, &car->rng, &car->engine_out);
-    if (car->engine_out.failed)
-        car->damage.engine = car->engine_out.new_engine_damage;
+    if (car->engine_out.failed)                 /* written back as ftol(d1·63) */
+        damage_set_engine(&car->drec, car->engine_out.new_engine_damage);
     if (car->engine_out.out_of_fuel_event)
-        car->damage.out_of_fuel = true;
+        damage_set_out_of_fuel(&car->drec, true);
+    damage_engine_inputs(&car->drec, &car->damage);
     double fuel = car->engine.fuel;             /* FUN_0049fca0 */
     double fi = car->geo.fuel_inertia_k * fuel;
     mb_set_mass(&car->mb, CAR_B_FUEL, fuel, fi, fi, fi);
@@ -561,6 +709,7 @@ bool car_init(Car *car, const CarInit *init)
     car->surface = init->surface;
     car->grip_class = init->grip_class;
     car->failure_scale = init->engine_failures;
+    car->player = !init->non_player;
     rng_seed(&car->rng, init->seed);
     tyre_tables_init();
 
@@ -667,5 +816,8 @@ bool car_init(Car *car, const CarInit *init)
     memset(&car->fb, 0, sizeof car->fb);
     car->air_speed = 0.0;
     car->sparks = false;
+    memset(&car->drec, 0, sizeof car->drec);
+    car->nimpacts = car->nsusp_events = 0;
+    car->damage_live = true;
     return true;
 }
