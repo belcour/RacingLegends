@@ -542,6 +542,11 @@ void car_damage_update(Car *car, int tick_rate)
     car->nimpacts = 0;
 }
 
+static double tyre_mean_slip(const TyreState *t, double sum)
+{
+    return t->slip_mean || t->slip_count == 0 ? sum : sum / t->slip_count;
+}
+
 void car_controls_tick(Car *car, const ControlsInput *in, const ControlsGates *gates,
                        int substeps, double tick_dt)
 {
@@ -559,10 +564,13 @@ void car_controls_tick(Car *car, const ControlsInput *in, const ControlsGates *g
     tc.engine_omega = car->readout[ST_ENGINE_RATE];
     tc.lf_omega = car->readout[ST_LF_RATE];
     tc.power_fraction = car->engine.power_fraction;
+    /* The aids read the mean slip of the last tick. The original's slow update (every tick)
+     * has averaged the sums by now; with slow models on their own slower clock (extended
+     * profile) it may not have run, so average here instead. */
     for (int k = 0; k < 2; k++)
-        tc.rear_slip[k] = car->tyre[2 + k].slip_x_sum;
+        tc.rear_slip[k] = tyre_mean_slip(&car->tyre[2 + k], car->tyre[2 + k].slip_x_sum);
     for (int k = 0; k < 4; k++)
-        tc.brake_slip[k] = car->tyre[k].slip_sum;
+        tc.brake_slip[k] = tyre_mean_slip(&car->tyre[k], car->tyre[k].slip_sum);
     static const ControlsInput idle = {.h_gear = -1};
     static const ControlsGates driving = {true, true, false};
     controls_tick(&car->controls, &car->ccfg, gates ? gates : &driving, in ? in : &idle, &tc,

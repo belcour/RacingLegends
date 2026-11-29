@@ -57,6 +57,7 @@ void tyre_begin_tick(TyreState *t)
 {
     t->slip_x_sum = t->slip_y_sum = t->slip_sum = 0.0;
     t->slip_count = 0;
+    t->slip_mean = false;
     t->sin_camber = 0.0;
     t->kind = 0;
     t->p_slide = t->p_roll = 0.0;
@@ -258,6 +259,7 @@ void tyre_gpl_slow_update(TyreState *t, double car_speed, double dt, TyreEffects
         t->slip_y_sum *= k;
         t->slip_sum *= k;
     }
+    t->slip_mean = true;
     t->c_rr = s->rr0 + s->rr2 * t->abs_wr * t->abs_wr;
     if (t->c_rr > 1.0)
         t->c_rr = 1.0;

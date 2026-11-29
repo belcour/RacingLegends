@@ -122,6 +122,7 @@ typedef struct TyreState {
     double slip_x_sum, slip_y_sum, slip_sum; /* +84 +88 +8c per-tick sums (averages after the
                                                 slow update) */
     int slip_count;                 /* +90 */
+    bool slip_mean;                 /* the sums are means (slow update ran since the tick began) */
     double sin_camber;              /* +94 sγ of the last evaluation */
     int kind;                       /* +98 surface kind of the last contact (0 = none) */
     double c_rr;                    /* +9c rolling-resistance coefficient (÷ pf) */
