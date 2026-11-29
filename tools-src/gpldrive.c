@@ -312,7 +312,10 @@ static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
     for (int i = 0; i < CAR_WHEELS; i++) {
         s->wheel_angle[i] = (float)v.wheel_spin[i];
         s->wheel_rate[i] = (float)st[rate_index[i]];
-        s->wheel_susp[i] = (float)v.travel[i];
+        /* FUN_004a20d0 + FUN_0049fc50: hub offset = travel clamped to ±0.2 m plus the slider's
+         * joint origin z (body record +0x4c), as the bootstrap publishes it */
+        double travel = r_clamp(v.travel[i], -0.2, 0.2);
+        s->wheel_susp[i] = (float)(travel + car->mb.body[car->slider_body[i]].origin.z);
     }
     s->front_steer = (float)v.wheel_steer[0]; /* the dashboard angle (LF hub) */
 }
