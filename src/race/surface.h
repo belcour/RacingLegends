@@ -27,10 +27,27 @@ typedef bool (*RaceSurfaceFn)(void *user, RV3 p, int *hint, RacePlane *out);
  * block once per contact). Writes up to `max` planes, returns how many. */
 typedef int (*RaceSurfaceMultiFn)(void *user, RV3 p, int *hint, RacePlane *out, int max);
 
+/* Optional (added for the clean track model, race/track.h): the original does not look up the road
+ * at the wheel centre. It tests a sphere per wheel that is fixed in the chassis frame (centre =
+ * chassis origin + R_chassis·offset, offset/radius from track_probe_offset) against the road's
+ * convex groups and evaluates the planes at the sphere centre. A car that can supply the chassis
+ * pose fills this struct and calls query_probe when it is set. */
+typedef struct RaceWheelProbe {
+    int wheel;          /* 0..3: LF, RF, LR, RR */
+    RV3 wheel_centre;   /* multibody wheel centre, world */
+    RV3 chassis_pos;    /* chassis origin (the collision pose position), world */
+    RV3 centre;         /* probe sphere centre, world */
+    double radius;      /* probe sphere radius */
+} RaceWheelProbe;
+
+typedef int (*RaceSurfaceProbeFn)(void *user, const RaceWheelProbe *probe, int *hint,
+                                  RacePlane *out, int max);
+
 typedef struct RaceSurface {
     RaceSurfaceFn query;
     void *user;
     RaceSurfaceMultiFn query_multi; /* used instead of query when set (may be NULL) */
+    RaceSurfaceProbeFn query_probe; /* used instead of both when set (may be NULL) */
 } RaceSurface;
 
 /* A flat infinite plane z = height of one kind (tests and the headless tool). */

@@ -19,7 +19,7 @@ static Car *new_car(RaceModelOptions opt)
     memset(&ci, 0, sizeof ci);
     ci.type = LOTUS;
     ci.level = 3;
-    ci.surface = (RaceSurface){race_flat_query, &ground, NULL};
+    ci.surface = (RaceSurface){race_flat_query, &ground, NULL, NULL};
     ci.options = opt;
     ci.seed = 0x2545f491;
     ci.controls.auto_shift = g_auto_shift;

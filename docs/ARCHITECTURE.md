@@ -347,8 +347,8 @@ Each element adds a wrench to a body's accumulator (+0x39c) and subtracts X·f f
 2. external collision wrench from the pose object (+0x158/+0x164, `FUN_004a0020`/`FUN_004a14f0`);
 3. gravity m·(0, 0, −9.80665) (0x55d0d0) rotated into the joint frame, on chassis, fuel, both
    front hubs and both rear wheels (`FUN_0049fd80`); head, front wheels and shafts get none
-   (`FUN_004a4d50`'s m·9.8 does not reach the player through the collision proxy in gplsim's
-   setup: the external wrench stayed 0 in diff car; TODO(verify) in the full game);
+   (`FUN_004a4d50`'s m·9.8 applies to non-player proxy bodies, not the player, so the external
+   wrench should be zero for a lone car; it is non-zero only for body-sphere contacts);
 4. aero `FUN_0049fe30`;
 5. front anti-roll bar, LF and RF spring/damper, rear anti-roll bar, LR and RR spring/damper;
 6. engine torque (`FUN_004a03a0` → native `FUN_004a0460`), gearbox drag `FUN_004a0490`, clutch
@@ -524,6 +524,74 @@ every 0.2 m along the track from recursive Hermite midpoint subdivision with Gau
 (σ = L·0.013·0.01, `rndSeed(1)`, deterministic per track; `FUN_00460e60/00460f20`); kinds 4–7 a
 tiled 16×16 grid, 0.2 m pitch, −8.5…+8.8 mm (0x558a40). The broad phase `FUN_004650f0` turns
 track queries into composite surface objects cached at cs+0x3314.
+
+Clean implementation: `src/race/track.c`/`track_contact.c`/`track_data.c` with `gplsim diff track`
+(100000 random points: `point` ≤ 3.1e-4 m, `normal` ≤ 3.6e-5, `locate` dlong ≤ 3.5e-4 m; Daytona
+4023.0354 m in 19 sections, 20118 bump samples, 0 profile differences > 1e-7 m). The original
+tests a sphere **fixed in the chassis frame** per wheel, not the wheel centre (Lotus fronts
+(1.4948, ±0.7615, −0.0182) r 0.43, rears (−0.9162, ±0.7615, 0.0072) r 0.46); `Car` supplies the
+probe and `RaceSurface.query_probe` tests it. Height records whose lateral slope stops decreasing
+are grouped into convex composites closed by `NOCONTACT` dividers; a wheel gets one contact per
+composite (two groups touched → two contacts). The planes are evaluated at the probe centre's
+(x, y) and **reused unchanged in the corrector** (`FUN_004735b0`). The original computes section
+lengths in float and bumps from `round(dlong·5)`/`round(dlat·5)`; 23 of 100000 random samples land
+on a rounding boundary and differ by ≤ 6.5 mm in the clean double calculation.
+TODO(verify): the grid-stall lateral copy at pose +0x40 (0 for the player in `gplsim`) in a real
+game session, and 3DO `T<collision` objects near the track.
+
+### Collision system (`src/race/collide.c`, RE notes `out/notes/collide.md`)
+
+The collision world (object 0x6cc098) is also the source of the road planes the tyres run on;
+without it the car falls through the track. Everything touchable is a convex hull: the
+intersection of half-spaces `n·p + d ≤ 0` (outward unit normals). Each plane carries the original's
+kind word (material 0..17) plus two flags: `NOCONTACT` 0x40000000 (bounds the solid but is never a
+contact face) and `COHERENT` 0x80000000 (hint with hysteresis). The track supplies hulls through
+`CollideGeomFn`: road strip composites (`FUN_004650f0`/`FUN_00462f40`) and five-plane wall solids
+from the `.trk` surface records; `src/race/track_collide.c` implements that adapter over the clean
+track model, with stable hull ids for contact persistence. Curved road planes are tangent planes
+evaluated at the query point (`FUN_004649a0`/`FUN_00464e60`).
+
+* **Shapes** (`FUN_00407e50` → player `FUN_004072f0`, others `FUN_00407f10`; table 0x546b78 +
+  type·0xf0): 11 body spheres (the same for all seven cars) plus four wheel spheres. A wheel
+  sphere is at `(rear_weight·wheelbase, ±track/2, tyre_radius − cg_height − 0.00547)` with radius
+  0.43/0.46 (0x547208). The player has 11 body colliders (vtables 0x539b78 body, 0x539b90 wheel →
+  tyre handler `FUN_004708e0`) but **no collidee hulls**. Other cars also get hulls (0x536bd0):
+  a body box with two sloped top faces (kind 16) and a box around each axle's wheels (kind 17).
+  Car-to-car contact is always one car's spheres against the other car's hulls; with two AI cars
+  the one with larger `|ω|²` is A (`FUN_00473820`).
+* **Tests**: sphere vs hull `FUN_00470b90` picks the plane of least penetration, projects the
+  sphere centre onto it and keeps a plane hint; a separating plane normally ends the test, but a
+  `COHERENT` hint ignores planes with `n·n_hint ≤ −0.5` and only yields to a deeper plane when
+  `n·n_hint > 0.7`. Box vs hull `FUN_00471090` tests one support corner per plane. The original's
+  pair tree (`FUN_00471950`) caches the hint, separation and stiction anchor per (part, hull),
+  releasing children when a box test separates.
+* **Contact force** (`FUN_0046fac0` body, `FUN_004701a0` AI wheel, force law `FUN_0049d520`):
+  penalty normal spring + damper (`kn` 0x55b558, `cn` 0x55b678), tangential anchor spring and
+  viscous friction (`ks` 0x55b4c8, `ct` 0x55b5e8, anchor drag 0x55b798), capped at μ times the
+  normal force (`μ` 0x55b708; rows 0x10/0x11 × 18 kinds). The normal force is **not** clamped at
+  zero, so it pulls when the surfaces separate fast. Against another car the force and impact
+  measure are multiplied by `hard_A·hard_B` (pose +0x1a4; `exp(−(gap/9)²)` from network
+  extrapolation, 1 offline). The wrench goes to the pose's +0x158/+0x164; the player's is zeroed
+  at both stages by `FUN_004a1d30`. A player wheel touching a car hull also pushes that car back
+  with the scaled tyre force and takes the opposite torque about its origin (`FUN_004708e0`).
+* **Impacts** (`FUN_00450550` → `FUN_00450690`, car damage): the largest measure per shape per
+  tick, reported when `measure > 0 && (|vn| > 2 || vt > 2)`, or `hardness[kind]·measure > 20000`
+  (0x55b8b8). The record holds the contact point, velocities, normal, `vn`, `|vt|` and the other
+  owner; wheel/rim impacts set the tyre flag that applies corner damage.
+* **Other cars in contact** become free rigid bodies (`FUN_004e3db0`: mass + fuel capacity/2 + 77),
+  integrated with Heun on momenta over both evaluations of a step
+  (`FUN_004e3ed0`/`FUN_004e4140`/`FUN_004e3e30`); `FUN_004a4d50` adds gravity 9.8 and marks them
+  "knocked" when the horizontal contact acceleration exceeds 2.45 m/s². Off the player's machine
+  the other cars are server-side single rigid bodies; on the player's machine they have no
+  multibody physics, only pose samples until a collision wakes a proxy body.
+
+`gplsim diff collide` compares every decision and response against the translated original:
+100000/100000 identical sphere and box decisions (separation ≤ 2.4e-7 m, contact ≤ 3.5e-7 m),
+force law within 2.2e-4 relative, handler forces ≤ 0.23 N and torques ≤ 0.94 N·m, proxy body
+positions ≤ 2.6e-4 m over 1000 bodies × 20 steps; a scripted Daytona crash at 14.5 m/s gives 58
+contacts with ≤ 0.044 N / 0.023 N·m response deviation. TODO(verify): the original's 3DO
+`T<collision` objects (e.g. the kind-0 vertical face hit near world (462, 108) in that crash) are
+not in the clean geometry adapter yet.
 
 ### Engine
 
@@ -733,6 +801,17 @@ Clean versions: `src/race/driveline.c`, `src/race/controls.c` (diff-tested with 
   disassembly; gaps from 0x464140 at x87 precision, `src/sim/fix/extraout_fix.c`);
   lateral 1 − (d/1.9035)²; cars ahead ΔV += V_lead·s·0.15625 (Σs ≤ 1.2), cars behind
   ΔV += V_self·s'·0.078125 (Σs' ≤ 0.15); Vair = max(0, |v| − ΔV). A full tow cuts drag ≈34 %.
+  Clean `src/race/world.c` reproduces the index-order update and the running-order ring
+  (`gplsim diff damage` over 1e6 rings: tow ΔV ≤ 2.3e-6, Vair ≤ 5.1e-6 m/s).
+* **Multi-car tick** (`FUN_00452480`, 36 Hz): pose trackers first dead-reckon other cars from
+  their last time-stamped samples (`FUN_00499300`, weight `exp(−(Δticks/9)²)`), then every active
+  car gets its per-car update (`FUN_0046bed0`), the running-order ring is insertion-sorted by
+  track distance, `FUN_004a4a20` runs controls → predictor (all cars) → collision stage 0 →
+  forces (all) → corrector (all) → collision stage 1 → forces (all) → commit (all), and finally
+  the damage queue is processed (`FUN_0044fac0`). Only the player's car has the full multibody;
+  the others are server-side single rigid bodies pushed by the AI controller. Clean
+  `src/race/world.[ch]` implements this order with `WorldCollideFn` hooks; with one car and no
+  hooks it is bit-identical to `race_sim_tick` over 180 ticks.
 * **Head** (`FUN_004a0c10`): 3-axis spring/damper tables (x0 −0.2, 1/dx 25, n 9; K 0x55d128:
   900, 500, 300, 140, 70, 0, −70, −140, −300, −500, −900; C 0x55d160: 40, 20, 10, 5, 2.5, 0,
   −2.5 … −40), ≈3.8 Hz, reacting on the chassis.

@@ -34,6 +34,7 @@
 #include "psys.h"
 #include "sim_gen.c.protos.h"
 #include "race/car.h"
+#include "race/track.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -369,6 +370,36 @@ static Car *new_car(Replay *r)
     return c;
 }
 
+/* A fourth car with the same imported state and input cells, but road contact from the clean
+ * track model (race/track) instead of the planes recorded from the original's collision system.
+ * It still replays the pose wrench so the comparison isolates the road contact. */
+static Car *new_track_car(Replay *r, const Track *t, TrackSurface *ts)
+{
+    CarInit ci;
+    memset(&ci, 0, sizeof ci);
+    ci.type = 5;
+    ci.level = 3;
+    ci.seed = 0x2545f491;
+    ci.engine_failures = getf(0x5f8e88);
+    RV3 pos;
+    double yaw;
+    if (!track_place(t, 4004.30, 9.5, &pos, &yaw))
+        return NULL;
+    ci.position = pos;
+    ci.yaw = yaw;
+    track_surface_init(ts, t);
+    ci.surface = track_surface(ts);
+    Car *c = malloc(car_size());
+    if (!car_init(c, &ci)) {
+        free(c);
+        return NULL;
+    }
+    r->car = c;
+    c->external = replay_external;
+    c->external_user = r;
+    return c;
+}
+
 /* ---- import of the original's state ------------------------------------------------------- */
 
 static void import_tyres(Car *c, uint32_t base)
@@ -583,17 +614,30 @@ int diff_car(int argc, char **argv)
 
     static TickRec rec[2]; /* current, previous */
     memset(rec, 0, sizeof rec);
-    Replay r1 = {0}, r2 = {0}, r3 = {0};
+    Replay r1 = {0}, r2 = {0}, r3 = {0}, r4 = {0};
     r1.import_anchors = true;
     Car *one = new_car(&r1), *phys = new_car(&r2), *full = new_car(&r3);
     if (!one || !phys || !full)
         return 2;
+    Track *track = track_load("daytona");
+    static TrackSurface ts;
+    Car *tracked = track ? new_track_car(&r4, track, &ts) : NULL;
+    if (!tracked)
+        printf("diff car: clean track surface case skipped (no Daytona track data)\n");
 
-    static DiffStat st[CAR_STATES];
+    static DiffStat st[CAR_STATES], st_track[CAR_STATES];
     for (int k = 0; k < CAR_STATES; k++) {
         st[k].name = state_name(k);
         st[k].tol = state_tol(k);
+        st_track[k].name = state_name(k);
+        st_track[k].tol = state_tol(k);
     }
+    /* The clean track evaluates the same road in double (plane offsets differ by up to 3.3e-4 m
+     * against the original's float geometry), which feeds the drivetrain through the tyre forces. */
+    st_track[33].tol = 2e-4; /* engine angle */
+    st_track[34].tol = 0.02; /* engine speed */
+    st_track[35].tol = 2e-4; /* clutch angle */
+    st_track[36].tol = 0.02; /* clutch speed */
     enum { S_FUEL, S_PF, S_OIL, S_WATER, S_TREAD, S_CARCASS, S_KZ, S_GRIP, S_INPUT, S_NSLOW };
     DiffStat slow[S_NSLOW] = {
         {"engine fuel kg", 0, 0, 2e-5, 0, 0},      {"engine power fraction", 0, 0, 1e-6, 0, 0},
@@ -641,9 +685,14 @@ int diff_car(int argc, char **argv)
         if (tick > 0) {
             g_detail = verbose == -tick;
             import_all(one, &r1, prev);
+            if (tracked)
+                import_all(tracked, &r4, prev);
             g_detail = false;
-            for (int w = 0; w < CAR_WHEELS; w++) /* FUN_004a2770 resets them after the import */
+            for (int w = 0; w < CAR_WHEELS; w++) { /* FUN_004a2770 resets them after the import */
                 tyre_begin_tick(&one->tyre[w]);
+                if (tracked)
+                    tyre_begin_tick(&tracked->tyre[w]);
+            }
         }
         if (tick == window)
             import_all(phys, &r2, prev);
@@ -727,6 +776,17 @@ int diff_car(int argc, char **argv)
             }
         }
 
+        /* 4. the clean track surface, one tick from the original's imported state */
+        if (tracked && tick > 0) {
+            tracked->air_speed = vair;
+            r4.rec = cur;
+            r4.eval = 1;
+            for (int k = 0; k < STEPS; k++)
+                car_physics_step(tracked, cur->in[k], 1.0 / 288.0);
+            car_slow_update(tracked, 1.0 / 36.0);
+            add_states(st_track, tracked, tick);
+        }
+
         /* 2. physics-only run from the window start */
         if (tick >= window) {
             r2.rec = cur;
@@ -773,6 +833,10 @@ int diff_car(int argc, char **argv)
     int bad = diff_stat_report(st, CAR_STATES);
     printf(" slow models after the tick:\n");
     bad += diff_stat_report(slow, S_NSLOW - 1);
+    if (tracked) {
+        printf("4. clean track surface, state imported each tick (%d ticks):\n", ticks - 1);
+        bad += diff_stat_report(st_track, CAR_STATES);
+    }
     printf("2. physics-only run from tick %d (original input cells, own state):\n", window);
     print_growth("physics-only", gphys, nphys);
     printf("3. full run from the placement (own controls, %d ticks with a different gear; "
@@ -780,5 +844,6 @@ int diff_car(int argc, char **argv)
     diff_stat_report(&slow[S_INPUT], 1);
     print_growth("full", gfull, nfull);
     printf("diff car: %s\n", bad ? "FAIL" : "ok");
+    track_free(track);
     return bad ? 1 : 0;
 }

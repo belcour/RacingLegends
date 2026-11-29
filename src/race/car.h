@@ -86,6 +86,12 @@ typedef struct CarImpact {
  * chassis origin, asked for at every force evaluation. NULL = none. */
 struct Car;
 typedef void (*CarExternalFn)(void *user, const struct Car *car, RV3 *force, RV3 *torque);
+/* Per wheel/contact reaction on another car (FUN_004708e0): `force_world` is the tyre force
+ * before the other car's hardness factor and `point` is the contact point (world). The hook may
+ * accumulate the opposite force on the other car and returns the factor to apply to this wheel
+ * (hardness product when another car was contacted, else 1). NULL = no reaction. */
+typedef double (*CarWheelForceFn)(void *user, const struct Car *car, int wheel, int contact,
+                                  RV3 force_world, RV3 point, int kind);
 
 /* What the presentation layer needs per car (interpolated by race/sim between ticks). */
 typedef struct CarView {
@@ -123,6 +129,8 @@ typedef struct Car {
     RaceSurface surface;
     CarExternalFn external;       /* collision wrench hook (NULL = none) */
     void *external_user;
+    CarWheelForceFn wheel_force;  /* wheel contact reaction hook (NULL = none) */
+    void *wheel_force_user;
     int grip_class;
 
     /* bodies and suspension */
@@ -167,6 +175,12 @@ typedef struct Car {
                                      keeps one per contact pair; here by contact order) */
     int surface_hint[CAR_WHEELS];
     int ncontacts[CAR_WHEELS];    /* surfaces found at the last evaluation */
+    /* The original evaluates the collision planes at the predictor pose and reuses them in the
+     * corrector (FUN_004735b0/FUN_004736b0). Only RaceSurface.query_probe needs this cache. */
+    RacePlane probe_plane[CAR_WHEELS][CAR_MAX_CONTACTS];
+    int probe_n[CAR_WHEELS];
+    bool probe_valid[CAR_WHEELS];
+    int force_eval;               /* 0 = predictor (fresh planes), >0 = corrector (reuse) */
     double rr_torque[CAR_WHEELS]; /* rolling-resistance torque 0x78a7a8.. (reset per solve) */
     double impact[CAR_WHEELS];    /* last FUN_0049e300 result per wheel */
     bool sparks;                  /* rim sparks since the last control tick */

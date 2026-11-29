@@ -78,14 +78,46 @@ static void wheel_contacts(Car *car)
                           &pose.toe);
         RacePlane planes[CAR_MAX_CONTACTS];
         int n = 0;
-        if (car->surface.query_multi)
+        bool cache_hit = false;
+        if (car->surface.query_probe) {
+            if (car->force_eval > 0 && car->probe_valid[w]) {
+                n = car->probe_n[w];
+                memcpy(planes, car->probe_plane[w], (size_t)n * sizeof planes[0]);
+                cache_hit = true;
+            } else {
+                /* The original tests a sphere fixed in the chassis frame, not the wheel centre
+                 * (FUN_004072f0/FUN_00407cd0, table 0x546b78). Its offset is pure car geometry, so
+                 * the car computes it and lets the surface decide which planes it touches. */
+                const MBBody *ch = &s->body[CAR_B_CHASSIS];
+                const CarSpec *spec = car->spec;
+                bool front = w < 2;
+                double side = (w & 1) ? -0.5 : 0.5;
+                double x = front ? spec->rear_weight * spec->wheelbase
+                                 : -((1.0 - spec->rear_weight) * spec->wheelbase);
+                RV3 off = rv3((float)x,
+                              (float)(spec->track[front ? 0 : 1] * side),
+                              (float)(carspec_tyre_radius(spec, w) - spec->cg_height - 0.00547));
+                RaceWheelProbe pr = {
+                    w, pose.centre, ch->pos, rv3_add(ch->pos, rm3_mul_v(&ch->body_rot, off)),
+                    front ? (double)0.43f : (double)0.46f /* 0x547208..0x547214 */
+                };
+                n = car->surface.query_probe(car->surface.user, &pr, &car->surface_hint[w], planes,
+                                             CAR_MAX_CONTACTS);
+            }
+        } else if (car->surface.query_multi) {
             n = car->surface.query_multi(car->surface.user, pose.centre, &car->surface_hint[w],
                                          planes, CAR_MAX_CONTACTS);
-        else if (car->surface.query)
+        } else if (car->surface.query) {
             n = car->surface.query(car->surface.user, pose.centre, &car->surface_hint[w],
                                    &planes[0]) ? 1 : 0;
+        }
         if (n > CAR_MAX_CONTACTS)
             n = CAR_MAX_CONTACTS;
+        if (car->surface.query_probe && !cache_hit) {
+            car->probe_n[w] = n;
+            memcpy(car->probe_plane[w], planes, (size_t)n * sizeof planes[0]);
+            car->probe_valid[w] = true;
+        }
         /* a wheel that came off (level 3) has its collision shape disabled (FUN_00450cd0 sets
          * shape +0x28). TODO(verify): +0x28 is the shape's "disabled" flag */
         if (damage_wheel_level(&car->drec, w) == 3)
@@ -96,6 +128,18 @@ static void wheel_contacts(Car *car)
             TyreContactOut o;
             tyre_contact(&car->tyre[w], car->tyre_model, &pose, &planes[i], &car->anchor[w][i],
                          car->in[CTL_IN_BRAKE], car->dt, &o);
+            /* FUN_004708e0: when the wheel touches another car both cars' hardness scales the
+             * tyre force, and the other car's pose gets the opposite force/torque. */
+            if (car->wheel_force) {
+                double scale = car->wheel_force(car->wheel_force_user, car, w, i, o.force_world,
+                                                o.contact, planes[i].kind);
+                if (scale != 1.0) {
+                    o.force_local = rv3_scale(o.force_local, scale);
+                    o.torque_local = rv3_scale(o.torque_local, scale);
+                    o.force_world = rv3_scale(o.force_world, scale);
+                    o.impact *= fabs(scale);
+                }
+            }
             double wr[6] = {o.force_local.x, o.force_local.y, o.force_local.z,
                             o.torque_local.x, o.torque_local.y, o.torque_local.z};
             mb_add_wrench(s, car->wheel_body[w], wr);
@@ -334,6 +378,8 @@ void car_step_begin(Car *car, const double in[CTL_INPUTS], double dt)
     fix_pointers(car);
     car->dt = dt;
     memcpy(car->in, in, sizeof car->in);
+    car->force_eval = 0;
+    memset(car->probe_valid, 0, sizeof car->probe_valid);
     /* FUN_004a38f0: FUN_004af000 copies the input cells, predictor + velocity solve, readout */
     mb_set_input(&car->mb, 0, in[CTL_IN_STEER_LF]);
     mb_set_input(&car->mb, 1, in[CTL_IN_STEER_RF]);
@@ -345,6 +391,7 @@ void car_step_forces(Car *car)
 {
     fix_pointers(car);
     eval_forces(car);                       /* contacts, FUN_004a41e0 */
+    car->force_eval++;                      /* the next evaluation is the corrector */
 }
 
 void car_step_correct(Car *car)
@@ -558,6 +605,8 @@ void car_get_state(const Car *car, double out[CAR_STATES])
 void car_set_state(Car *car, const double in[CAR_STATES])
 {
     fix_pointers(car);
+    car->force_eval = 0;
+    memset(car->probe_valid, 0, sizeof car->probe_valid);
     mb_set_state(&car->mb, in);
     after_solve(car);
     mb_start(&car->mb, forces_cb, car);
