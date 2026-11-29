@@ -200,6 +200,8 @@ typedef struct CollideCar {
     CollideBody *body;          /* proxy rigid body or NULL (contacts then go to force/torque) */
     bool tyre_wheels;           /* wheel planes to the tyre model (player) instead of penalty */
     bool has_hull;              /* other cars' spheres can hit it (all cars but the player) */
+    bool passive;               /* kinematic (a remote car's tracker pose): offers hulls only,
+                                   its spheres are not evaluated unless `body` is set */
     double hardness;            /* +0x1a4: 1 offline (network extrapolation fades it) */
     /* results of the last evaluation */
     RV3 force, torque;          /* world, torque about pose.pos (cars without a proxy body) */
@@ -328,6 +330,8 @@ typedef struct CollideRaceLink {
      * are added to the collision wrench at the next stage, before any car's force block. */
     RV3 react_force[COLLIDE_MAX_CARS], react_torque[COLLIDE_MAX_CARS];
     CollideRaceCar car[COLLIDE_MAX_CARS];
+    CollideImpactFn on_impact;   /* optional: every impact, before it reaches the cars */
+    void *impact_user;
 } CollideRaceLink;
 
 /* Add cars[0..n) (player = index of the player's car or −1: no collidee hulls, like the

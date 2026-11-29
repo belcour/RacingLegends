@@ -64,8 +64,9 @@ simulation.
 ## 3. Repository map
 
 ```
-CMakeLists.txt        build (targets: gplcore, gplrender, gpltool, gplview, shaders)
-src/core/             fs (case-insensitive game-relative paths), bytes.h (LE readers), vecmath.h
+CMakeLists.txt        build (targets: gplcore, gplrace, gplgame, gplrender, gpltool, gplview, gplcar,
+                      gpldrive, shaders)
+src/core/             fs (case-insensitive game-relative paths), bytes.h (LE readers/writers), vecmath.h
 src/assets/           piff, dat (libfile archives), bitmap (BMAP/MIP/SRB → RGBA), obj3d (3DO4), library (search path + cache)
 src/scene/            objdraw: PRIM display-list interpreter → world-space triangles in painter's order
 src/render/           vkr: Vulkan 1.3 deferred renderer (visibility buffer → G-buffer → shading;
@@ -75,8 +76,11 @@ src/race/             clean, portable simulation (gplrace): multibody, tyres, en
                       controls, setups, car assembly (docs/SIM_DESIGN.md)
 src/sim/              dev-only bootstrap: i386 runtime for decompiler-translated code (see §6)
 src/third_party/      vendored single-header libs (stb_image_write)
+src/net/              network messages (LE) and transports (loopback with latency/jitter/loss)
+src/game/             sessions (gplgame): host (AI cars, remote humans), client (player + remote
+                      cars), remote-car trackers/proxies (docs/SIM_DESIGN.md §9)
 src/sim/diff/         differential tests: src/race vs the translated original (gplsim diff <name>)
-tests/                CTest tests, one executable per test_*.c (tests/test.h helpers)
+tests/                CTest tests, one executable per test_*.c (tests/test.h helpers): race/, net/, game/
 tools-src/            gpltool (asset CLI), gplview (track/car viewer), gpldrive (drive the
                       bootstrap), gplcar (headless clean-simulation runner)
 shaders/              GLSL → SPIR-V at build time (glslc), embedded as C arrays

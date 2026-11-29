@@ -816,6 +816,25 @@ Clean versions: `src/race/driveline.c`, `src/race/controls.c` (diff-tested with 
   the others are server-side single rigid bodies pushed by the AI controller. Clean
   `src/race/world.[ch]` implements this order with `WorldCollideFn` hooks; with one car and no
   hooks it is bit-identical to `race_sim_tick` over 180 ticks.
+* **Remote/AI cars on the client: pose trackers** (0x6bbc40 + i·0x29c; out/notes/world.md). The
+  client never simulates other cars: the server (a local thread in single player, "server packet
+  freq via memory") sends time-stamped samples of **position, quaternion and its 36 Hz tick**
+  only (`FUN_00499140` / `FUN_00499090`). A sample n = 1..36 ticks after the previous one updates
+  the derivatives (`FUN_00498ce0`, rate 36 assumed, TODO(verify)): v = Δp·36/n, body ω =
+  2·vec(q* ⊗ Δq)·36/n (Δq sign-flipped when |Δq|² ≥ 1); from the second sample v and ω are
+  averaged 50/50 with the old values, a = Δv·36/n with its ground-normal component replaced by
+  the vertical-acceleration estimate (+0x48), averaged too, and a lag estimate (+0x44) starts at
+  n/2 and follows 0.5·L + 0.75·n. Older or duplicate samples are dropped; a gap < −36 resets.
+  Each tick `FUN_00499300` extrapolates n = now − sample tick (|n| > 36 resets): p = p_s + (v +
+  a·(L + n/2)/36)·n/36, q = norm(q_s + q_s ⊗ (0, 0, ω_z·n/72, 0)) (yaw only); keeps the chassis
+  origin ≥ 0.225 m above the ground plane (+0x20c point, +0x218 normal), blends it to 0.29 m for
+  stale samples ((|n| − 5)·0.2 from |n| = 6, fully at 10) and removes velocity into the ground
+  from the tracker itself; vertical estimate +0x48 = ½(+0x48 + max(−20(h − 0.29), −9.8·n_z)).
+  Collision hardness (pose +0x1a4) = exp(−(n/9)²). When a collision body (+0x4c) owns the car the
+  tracker integrates that body instead until samples take over again (+0x28c/+0x290/+0x294
+  counters, TODO(verify) the exact hand-back rule). The server's AI cars are force-driven rigid
+  bodies (`FUN_004a4bd0`/`FUN_004a4d50`); the AI controller (0x443000–0x44f000) is not analysed.
+  Clean: `src/race/remote.c` (tracker), `src/game/` (sessions; see `SIM_DESIGN.md` §9).
 * **Head** (`FUN_004a0c10`): 3-axis spring/damper tables (x0 −0.2, 1/dx 25, n 9; K 0x55d128:
   900, 500, 300, 140, 70, 0, −70, −140, −300, −500, −900; C 0x55d160: 40, 20, 10, 5, 2.5, 0,
   −2.5 … −40), ≈3.8 Hz, reacting on the chassis.

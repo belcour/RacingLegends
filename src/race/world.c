@@ -176,6 +176,31 @@ static int ring_pos(const RaceWorld *w, int car)
     return 0;
 }
 
+/* Slipstream of car i with the extra (remote) cars in the running order: own cars as stored,
+ * extras after them, the ring sorted by distance (ties: insertion order). */
+static double slip_with_extras(const RaceWorld *w, int i)
+{
+    SlipCar sc[2 * WORLD_MAX_CARS];
+    int ring[2 * WORLD_MAX_CARS], n = 0;
+    for (int j = 0; j < w->ncars; j++)
+        sc[n++] = (SlipCar){w->info[j].dlong, w->info[j].dlat, w->info[j].vair};
+    for (int j = 0; j < w->nextra && n < 2 * WORLD_MAX_CARS; j++)
+        sc[n++] = (SlipCar){w->extra[j].dlong, w->extra[j].dlat, w->extra[j].vair};
+    int self = 0;
+    for (int k = 0; k < n; k++) {
+        int m = k;
+        while (m > 0 && sc[ring[m - 1]].dlong > sc[k].dlong) {
+            ring[m] = ring[m - 1];
+            m--;
+        }
+        ring[m] = k;
+    }
+    for (int k = 0; k < n; k++)
+        if (ring[k] == i)
+            self = k;
+    return world_slipstream(sc, ring, n, self, w->cfg.track_length, NULL);
+}
+
 /* FUN_0046bed0 for every car (index order): track position, air speed, slipstream. */
 static void per_car_update(RaceWorld *w)
 {
@@ -185,7 +210,9 @@ static void per_car_update(RaceWorld *w)
         double v = car_speed(w->car[i]);
         w->info[i].vair = v;
         double dv = 0.0;
-        if (i == w->player || w->cfg.slipstream_all) {
+        if ((i == w->player || w->cfg.slipstream_all) && w->nextra > 0) {
+            dv = slip_with_extras(w, i);
+        } else if (i == w->player || w->cfg.slipstream_all) {
             for (int j = 0; j < w->ncars; j++)
                 sc[j] = (SlipCar){w->info[j].dlong, w->info[j].dlat, w->info[j].vair};
             dv = world_slipstream(sc, w->order, w->ncars, ring_pos(w, i), w->cfg.track_length,

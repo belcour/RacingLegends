@@ -780,6 +780,10 @@ static void car_vs_car(CollideWorld *w, CollideCarPair *p)
         B->touched = true;
 }
 
+/* A passive car (a remote car's tracker pose) only offers its hulls, unless a proxy body has
+ * taken it over. */
+static bool sphere_active(const CollideCar *c) { return !c->passive || c->body; }
+
 static void car_contacts(CollideWorld *w)
 {
     for (int i = 0; i < COLLIDE_CAR_PAIRS; i++)
@@ -787,17 +791,21 @@ static void car_contacts(CollideWorld *w)
     for (int i = 0; i < w->ncars; i++) {
         for (int j = i + 1; j < w->ncars; j++) {
             CollideCar *ci = &w->car[i], *cj = &w->car[j];
-            if (!ci->present || !cj->present || (!ci->has_hull && !cj->has_hull))
+            if (!ci->present || !cj->present)
+                continue;
+            /* A's spheres against B's hulls; passive cars only offer hulls */
+            bool ij = sphere_active(ci) && cj->has_hull, ji = sphere_active(cj) && ci->has_hull;
+            if (!ij && !ji)
                 continue;
             double reach = box_radius(&ci->shape.root_box) + box_radius(&cj->shape.root_box);
             RV3 dp = rv3_sub(ci->pose.pos, cj->pose.pos);
             if (rv3_dot(dp, dp) > reach * reach)
                 continue;
             int a = i, b = j;
-            if (!cj->has_hull) {
+            if (!ij) {
                 a = j;
                 b = i;
-            } else if (ci->has_hull) { /* FUN_00473820: the faster-rotating car is A */
+            } else if (ji) { /* FUN_00473820: the faster-rotating car is A */
                 double wi = rv3_dot(ci->pose.omega, ci->pose.omega);
                 double wj = rv3_dot(cj->pose.omega, cj->pose.omega);
                 if (wi < wj) {
@@ -836,7 +844,7 @@ void collide_eval(CollideWorld *w)
                 hull_to_world(&c->shape.hull[k], &c->pose, &c->world_hull[k]);
     }
     for (int i = 0; i < w->ncars; i++)
-        if (w->car[i].present)
+        if (w->car[i].present && sphere_active(&w->car[i]))
             track_contacts(w, i);
     car_contacts(w);
 }
@@ -939,9 +947,22 @@ void collide_link_commit(CollideCarLink *l)
 
 /* ---- link to race/world --------------------------------------------------------------------- */
 
+/* Link entry of collision car k (cars added to the world after collide_race_attach — remote cars
+ * — have none). */
+static Car *race_car_of(const CollideRaceLink *l, int k)
+{
+    for (int i = 0; i < l->ncars; i++)
+        if (l->car[i].index == k)
+            return l->car[i].car;
+    return NULL;
+}
+
 static void race_impact(void *user, const CollideImpact *im)
 {
     CollideRaceLink *l = user;
+    if (l->on_impact)
+        l->on_impact(l->impact_user, im);
+    Car *self = race_car_of(l, im->car), *other = im->other >= 0 ? race_car_of(l, im->other) : NULL;
     CarImpact ci;
     memset(&ci, 0, sizeof ci);
     ci.shape = im->part;
@@ -950,12 +971,13 @@ static void race_impact(void *user, const CollideImpact *im)
     ci.normal = im->normal;
     ci.tyre = im->part_kind == COLLIDE_KIND_TYRE; /* FUN_00450690: record +8 == 0x11 */
     ci.region = -1;
-    car_impact(l->car[im->car].car, &ci);
-    if (im->other >= 0) { /* the other car: record +0xc (the hull's kind) decides the corner */
+    if (self)
+        car_impact(self, &ci);
+    if (other) { /* the other car: record +0xc (the hull's kind) decides the corner */
         ci.shape = COLLIDE_OTHER_SHAPE + im->part;
         ci.normal = rv3_neg(im->normal);
         ci.tyre = im->surface == COLLIDE_KIND_TYRE;
-        car_impact(l->car[im->other].car, &ci);
+        car_impact(other, &ci);
     }
 }
 

@@ -4,7 +4,13 @@
  * link, src/sim/simlink.h).
  *
  *   gpldrive [--root DIR] [--track daytona] [--car lotus --cartype 5] [--bootstrap] [--sim PATH]
- *            [--frames N --capture out.png] [--validation] [--demo (autopilot, for tests)]
+ *            [--ai N] [--grid STALL] [--net lan|internet] [--latency MS] [--jitter MS]
+ *            [--loss PERCENT] [--frames N --capture out.png] [--validation]
+ *            [--demo (autopilot: race/ai drives your car; scripted launch with --bootstrap)]
+ *
+ * Opponents (--ai N, default 5; 0 = alone): a local AI host (src/game/host) whose cars reach this
+ * client only as remote cars over a loopback link with LAN (default) or internet latency, jitter
+ * and loss, exactly as a networked race would; you start behind them (--grid to choose).
  *
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
  *       Space = clutch, C = chase/cockpit/free camera, F = fog, P = screenshot, H = help,
@@ -39,11 +45,8 @@
 #include "core/fs.h"
 #include "assets/bitmap.h"
 #include "assets/library.h"
-#include "race/collide.h"
-#include "race/sim.h"
-#include "race/track.h"
-#include "race/track_collide.h"
-#include "race/world.h"
+#include "game/client.h"
+#include "game/host.h"
 #include "scene/objdraw.h"
 #include "scene/trackdraw.h"
 #include "render/vkr.h"
@@ -195,21 +198,29 @@ static bool sim_read(Sim *s, SimLinkState *out)
 }
 
 /* ---- clean simulation ---------------------------------------------------------------------
- * The same state record the bootstrap publishes is filled from RaceWorld/CarView, so the
- * renderer, animation and camera code are shared by both engines. */
+ * A session (src/game): the player's car in a GameClient and, with --ai N, a GameHost running N
+ * AI cars that reach the client only as remote cars through a loopback transport with LAN or
+ * internet latency/jitter/loss — the code path of a networked race. The same state record the
+ * bootstrap publishes is filled from the player's CarView, so the renderer, animation and
+ * camera code are shared by both engines. */
 #define CLEAN_TICK_HZ 144
 #define CLEAN_STEP_HZ 1152
 
 typedef SimLinkState DriveState;
 
+typedef struct CleanOptions {
+    int nai;                     /* AI opponents (0 = alone) */
+    int grid;                    /* player's grid stall, −1 = behind the AI */
+    NetLoopConfig net;
+    bool autopilot;              /* --demo: race/ai drives the player's car */
+} CleanOptions;
+
 typedef struct CleanSim {
-    RaceWorld world;
     Track *track;
-    TrackSurface surface;
-    TrackCollideGeom geom;
-    TrackLocator locator;
-    CollideWorld *cw;
-    CollideRaceLink link;
+    GameClient client;
+    GameHost host;
+    NetLoop loop;
+    bool host_on;
     int cam_hint;
     int wheel_hint[CAR_WHEELS];
     double draw_radius[CAR_WHEELS]; /* radius of the drawn tyre models (0 = physics radius) */
@@ -217,65 +228,72 @@ typedef struct CleanSim {
 
 static void clean_free(CleanSim *cs)
 {
-    race_world_free(&cs->world);
-    free(cs->cw);
+    if (cs->host_on)
+        game_host_free(&cs->host);
+    game_client_free(&cs->client);
+    net_loop_free(&cs->loop);
     track_free(cs->track);
     memset(cs, 0, sizeof *cs);
 }
 
-static bool clean_init(CleanSim *cs, const char *root, const char *name, int cartype)
+static bool clean_init(CleanSim *cs, const char *root, const char *name, int cartype,
+                       const CleanOptions *opt)
 {
     memset(cs, 0, sizeof *cs);
     fs_set_root(root);
     cs->track = track_load(name);
     if (!cs->track)
         return false;
-    double dl = 4004.30, dt = 9.5, heading = 0.0; /* Daytona stall 0, as gplsim's START_* */
+    net_loop_init(&cs->loop, &opt->net);
+    NetTransport host_end = net_loop_transport(&cs->loop, 0);
+    NetTransport client_end = net_loop_transport(&cs->loop, 1);
+
+    GameClientConfig cc;
+    memset(&cc, 0, sizeof cc);
+    cc.track = cs->track;
+    cc.track_name = name;
+    cc.car_type = cartype;
+    cc.stall = opt->grid >= 0 ? opt->grid : opt->nai;
+    cc.sim = race_sim_extended(CLEAN_TICK_HZ, CLEAN_STEP_HZ);
+    cc.id = 0;
+    cc.sample_every = 1;
+    cc.autopilot = opt->autopilot;
+    cc.autopilot_start = opt->nai > 0 ? game_host_defaults().start_time : 1.5;
     const char *start = getenv("GPLSIM_START"); /* "dlong,dlat" in metres, as the bootstrap */
-    if (start && sscanf(start, "%lf,%lf", &dl, &dt) != 2)
-        fprintf(stderr, "gpldrive: bad GPLSIM_START=%s\n", start);
-    if (!start && !track_grid_stall0(name, &dl, &dt))
-        fprintf(stderr, "gpldrive: no grid stall 0 in track.ini, starting at %.2f %.2f\n", dl, dt);
-    RV3 pos;
-    if (!track_place(cs->track, dl, dt, &pos, &heading)) {
-        fprintf(stderr, "gpldrive: cannot place the car on %s\n", name);
-        clean_free(cs);
-        return false;
+    if (start) {
+        if (sscanf(start, "%lf,%lf", &cc.dlong, &cc.dlat) == 2)
+            cc.place_at = true;
+        else
+            fprintf(stderr, "gpldrive: bad GPLSIM_START=%s\n", start);
     }
-    track_surface_init(&cs->surface, cs->track);
-    track_locator_init(&cs->locator, cs->track);
-    track_collide_geom_init(&cs->geom, cs->track);
-    cs->cw = malloc(collide_world_size());
-    if (!cs->cw) {
-        clean_free(cs);
-        return false;
+    if (opt->nai > 0) {
+        GameHostConfig hc = game_host_defaults();
+        hc.track = cs->track;
+        hc.track_name = name;
+        hc.nai = opt->nai;
+        hc.first_id = 1;
+        /* the AI fill the grid from the pole, skipping the player's stall */
+        hc.first_stall = opt->grid == 0 ? 1 : 0;
+        if (!game_host_init(&cs->host, &hc, host_end)) {
+            fprintf(stderr, "gpldrive: cannot start the AI host\n");
+            clean_free(cs);
+            return false;
+        }
+        cs->host_on = true;
     }
-    collide_world_init(cs->cw, track_collide_geom, &cs->geom);
-
-    CarInit init = {0};
-    init.type = cartype;
-    init.level = 0;
-    init.position = pos;
-    init.yaw = heading;
-    init.surface = track_surface(&cs->surface);
-    init.controls.auto_shift = true;
-    init.controls.low_speed_steer = true;
-    init.controls.steer_nonlinearity = 0.4;
-    init.seed = 1;
-
-    RaceWorldConfig cfg = {0};
-    cfg.sim = race_sim_extended(CLEAN_TICK_HZ, CLEAN_STEP_HZ);
-    cfg.track_length = track_length(cs->track);
-    cfg.locate = track_world_locate;
-    cfg.locate_user = &cs->locator;
-    cfg.collide = collide_race_step;
-    cfg.collide_user = &cs->link;
-    if (!race_world_init(&cs->world, &cfg) || race_world_add_car(&cs->world, &init) != 0 ||
-        !collide_race_attach(&cs->link, cs->cw, cs->world.car, cs->world.ncars, cs->world.player)) {
+    if (!game_client_init(&cs->client, &cc, opt->nai > 0 ? &client_end : NULL)) {
         clean_free(cs);
         return false;
     }
     return true;
+}
+
+/* One frame of wall time: the host's ticks, then the client's (the loopback carries the rest). */
+static int clean_advance(CleanSim *cs, double dt, const ControlsInput *in, const ControlsGates *g)
+{
+    if (cs->host_on)
+        game_host_advance(&cs->host, dt, 8);
+    return game_client_advance(&cs->client, dt, 16, in, g);
 }
 
 /* Presentation only. The physics tyre runs on the .trk surface *with* its bump profile (Daytona:
@@ -284,23 +302,23 @@ static bool clean_init(CleanSim *cs, const char *root, const char *name, int car
  * surface without them to ~1 mm). Drawn at the physical wheel centre the rigid tyre therefore
  * sinks into the drawn road in dips and under load. While the physical tyre touches the road,
  * move the drawn wheel along the chassis z axis so its tyre rests on the drawn road; airborne
- * wheels stay where the physics puts them, but never below the drawn road. */
+ * wheels stay where the physics puts them, but never below the drawn road. Used for remote cars
+ * too (their wheel centres come with the samples). */
 #define TYRE_LIFT_MAX 0.15 /* m: bump range (−84 mm) plus deflection and model size */
 
-static double clean_tyre_lift(CleanSim *cs, const Car *car, const CarView *v, const RM3 *R, int w)
+static double tyre_lift(const Track *t, int *hint, RV3 c, const RM3 *R, double r_draw,
+                        double r_phys)
 {
-    RV3 c = v->wheel_pos[w];
     TrackPos p;
-    if (!track_locate(cs->track, c.x, c.y, &cs->wheel_hint[w], &p))
+    if (!track_locate(t, c.x, c.y, hint, &p))
         return 0.0;
     double up = R->m[0][2] * p.normal.x + R->m[1][2] * p.normal.y + R->m[2][2] * p.normal.z;
     if (up < 0.5)
         return 0.0;                                   /* on its side or upside down */
-    double r_draw = cs->draw_radius[w] > 0.0 ? cs->draw_radius[w] : car->tyre[w].rec->radius;
     double h_phys = (c.z - p.z_bump) * p.normal.z;   /* above the physics road */
     double h_draw = (c.z - p.z) * p.normal.z;        /* above the drawn road */
     double lift = r_draw - h_draw;
-    if (h_phys >= car->tyre[w].rec->radius + 0.005)
+    if (h_phys >= r_phys + 0.005)
         lift = fmax(lift, 0.0);                       /* airborne: only prevent sinking */
     return r_clamp(lift / up, -TYRE_LIFT_MAX, TYRE_LIFT_MAX);
 }
@@ -308,7 +326,7 @@ static double clean_tyre_lift(CleanSim *cs, const Car *car, const CarView *v, co
 /* Publish the latest (or interpolated) tick into the presentation state. */
 static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
 {
-    RaceWorld *w = &cs->world;
+    RaceWorld *w = &cs->client.world;
     int p = w->player;
     Car *car = w->car[p];
     CarView v;
@@ -344,10 +362,50 @@ static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
         /* FUN_004a20d0 + FUN_0049fc50: hub offset = travel clamped to ±0.2 m plus the slider's
          * joint origin z (body record +0x4c), as the bootstrap publishes it */
         double travel = r_clamp(v.travel[i], -0.2, 0.2);
+        double r_phys = car->tyre[i].rec->radius;
+        double r_draw = cs->draw_radius[i] > 0.0 ? cs->draw_radius[i] : r_phys;
         s->wheel_susp[i] = (float)(travel + car->mb.body[car->slider_body[i]].origin.z +
-                                   clean_tyre_lift(cs, car, &v, &R, i));
+                                   tyre_lift(cs->track, &cs->wheel_hint[i], v.wheel_pos[i], &R,
+                                             r_draw, r_phys));
     }
     s->front_steer = (float)v.wheel_steer[0]; /* the dashboard angle (LF hub) */
+}
+
+/* Running position by distance covered (laps from dlong wraps; the start line is crossed once
+ * on the way from the grid). */
+typedef struct LapCount {
+    double last;
+    int laps;
+    bool seen;
+} LapCount;
+
+static double lap_distance(LapCount *c, double dlong, double len)
+{
+    if (c->seen) {
+        if (dlong < c->last - 0.5 * len)
+            c->laps++;
+        else if (dlong > c->last + 0.5 * len)
+            c->laps--;
+    }
+    c->seen = true;
+    c->last = dlong;
+    return c->laps * len + dlong;
+}
+
+static LapCount player_laps, remote_laps[GAME_MAX_CARS];
+
+static int clean_position(CleanSim *cs)
+{
+    double len = track_length(cs->track);
+    RaceWorld *w = &cs->client.world;
+    double me = lap_distance(&player_laps, w->info[w->player].dlong, len);
+    int pos = 1;
+    for (int i = 0; i < cs->client.remotes.n && i < GAME_MAX_CARS; i++) {
+        const GameRemote *r = &cs->client.remotes.car[i];
+        if (r->used && r->valid && lap_distance(&remote_laps[i], r->dlong, len) > me)
+            pos++;
+    }
+    return pos;
 }
 
 /* The track renderer positions its segmented 3DO by the camera's dlong and heading. */
@@ -521,21 +579,119 @@ typedef struct CarAnim {
     NodeOverride ov[8];
 } CarAnim;
 
+/* The letter of a car's tyre models ("<x>lftire0.3do"): not always the name's first letter
+ * (brabham uses r, brm b, murasama m). */
+static char tyre_prefix(Library *lib, const char *car)
+{
+    char name[32];
+    size_t size;
+    snprintf(name, sizeof name, "%clftire0.3do", car[0]);
+    if (lib_find(lib, name, &size))
+        return car[0];
+    for (char c = 'a'; c <= 'z'; c++) {
+        snprintf(name, sizeof name, "%clftire0.3do", c);
+        if (lib_find(lib, name, &size))
+            return c;
+    }
+    return car[0];
+}
+
 static void caranim_init(CarAnim *a, Library *lib, const Obj3D *obj, const char *car)
 {
     static const char *wheel[4] = {"lfwheel", "rfwheel", "lrwheel", "rrwheel"};
     static const char *hub[4] = {"lfhubframe", "rfhubframe", "lrhubframe", "rrhubframe"};
     static const char *pos[4] = {"lf", "rf", "lr", "rr"};
+    char prefix = tyre_prefix(lib, car);
     a->obj = obj;
     for (int w = 0; w < 4; w++) {
         a->wheel[w] = obj3d_handle(obj, wheel[w]);
         a->hub[w] = obj3d_handle(obj, hub[w]);
         for (int f = 0; f < 3; f++) {
             char name[64];
-            snprintf(name, sizeof name, "%c%stire%d.3do", car[0], pos[w], f);
+            snprintf(name, sizeof name, "%c%stire%d.3do", prefix, pos[w], f);
             a->tyre[w][f] = lib_object(lib, name);
         }
     }
+}
+
+/* Forward extent of a car's tyre models (their drawn radius) per wheel. */
+static void tyre_radii(const CarAnim *a, double r[CAR_WHEELS])
+{
+    for (int w = 0; w < CAR_WHEELS; w++) {
+        r[w] = 0.0;
+        const Obj3D *t = a->tyre[w][0];
+        for (int k = 0; t && k < t->nverts; k++)
+            r[w] = fmax(r[w], fabs(t->verts[k].x));
+    }
+}
+
+/* ---- other cars' models ----------------------------------------------------------------
+ * Each car type gets its own library and texture cache: the car archives reuse names
+ * (wheel1.3do, helmeg.3do, textures) with different contents. Loaded on first use. */
+typedef struct CarModel {
+    bool tried;
+    App *app;                    /* library + texture cache of this car */
+    const Obj3D *obj;
+    uint32_t root;               /* "car" entry point */
+    CarAnim anim;
+    double draw_radius[CAR_WHEELS];
+    int wheel_hint[CAR_WHEELS];
+} CarModel;
+
+static CarModel *car_model(CarModel models[CAR_TYPES], int type, Vkr *vkr, const char *carset)
+{
+    if (type < 0 || type >= CAR_TYPES)
+        return NULL;
+    CarModel *m = &models[type];
+    if (!m->tried) {
+        m->tried = true;
+        const char *dir = car_dir_names[type];
+        m->app = calloc(1, sizeof *m->app);
+        if (!m->app)
+            return NULL;
+        m->app->vkr = vkr;
+        m->app->lib = lib_create();
+        char path[512];
+        snprintf(path, sizeof path, "cars/%s/%s/%s.dat", carset, dir, dir);
+        if (!lib_add_dat(m->app->lib, path))
+            fprintf(stderr, "warning: cannot open %s\n", path);
+        snprintf(path, sizeof path, "cars/%s/%s", carset, dir);
+        lib_add_dir(m->app->lib, path);
+        snprintf(path, sizeof path, "cars/%s", carset);
+        lib_add_dir(m->app->lib, path);
+        lib_add_dat(m->app->lib, "objs/objs.dat");
+        lib_add_dir(m->app->lib, "objs");
+        snprintf(path, sizeof path, "%s.3do", dir);
+        m->obj = lib_object(m->app->lib, path);
+        if (m->obj) {
+            m->root = obj3d_handle(m->obj, "car");
+            caranim_init(&m->anim, m->app->lib, m->obj, dir);
+            tyre_radii(&m->anim, m->draw_radius);
+        } else {
+            fprintf(stderr, "warning: no model for car %s\n", dir);
+        }
+    }
+    return m->obj ? m : NULL;
+}
+
+static void car_models_free(CarModel models[CAR_TYPES])
+{
+    for (int i = 0; i < CAR_TYPES; i++)
+        if (models[i].app) {
+            lib_destroy(models[i].app->lib);
+            free(models[i].app);
+        }
+}
+
+/* Drawing state of a remote car between its last two local ticks. */
+static Xform collide_xform(const CollidePose *p)
+{
+    Xform x;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            x.r[r][c] = (float)p->rot.m[r][c];
+    x.t = v3((float)p->pos.x, (float)p->pos.y, (float)p->pos.z);
+    return x;
 }
 
 /* Overrides for this frame; `blend` (0..1) advances the spin angles towards the next tick. */
@@ -577,12 +733,60 @@ static float approach(float v, float target, float rate, float dt)
     return fmaxf(target, v - rate * dt);
 }
 
+/* The other cars of the session, each between its last two local ticks, with its own model,
+ * wheel spin, steering, suspension and the same tyre placement as the player's car. */
+#define REMOTE_DRAW_DIST 700.0f /* m */
+
+static void draw_remotes(CleanSim *cs, CarModel models[CAR_TYPES], Vkr *vkr, const char *carset,
+                         DrawContext *ctx, DrawList *dl, Vec3 eye, float alpha, double tick_hz)
+{
+    GameRemotes *rs = &cs->client.remotes;
+    for (int i = 0; i < rs->n; i++) {
+        GameRemote *r = &rs->car[i];
+        if (!r->used || !r->valid)
+            continue;
+        CarModel *m = car_model(models, r->type, vkr, carset);
+        if (!m)
+            continue;
+        Xform a = collide_xform(&r->prev), b = collide_xform(&r->cur);
+        Xform x = pose_blend(&a, &b, alpha);
+        Vec3 to = v3_sub(x.t, eye);
+        if (v3_dot(to, to) > REMOTE_DRAW_DIST * REMOTE_DRAW_DIST)
+            continue;
+        DriveState s;
+        memset(&s, 0, sizeof s);
+        RM3 R;
+        for (int rr = 0; rr < 3; rr++)
+            for (int c = 0; c < 3; c++)
+                R.m[rr][c] = x.r[rr][c];
+        const CarSpec *spec = carspec_get(r->type);
+        for (int w = 0; w < CAR_WHEELS; w++) {
+            s.wheel_angle[w] = (float)r->wheel_angle[w];
+            s.wheel_rate[w] = r->last.wheel_rate[w];
+            Vec3 wc = xf_apply(&x, v3(r->last.wheel[w][0], r->last.wheel[w][1], r->last.wheel[w][2]));
+            double r_phys = carspec_tyre_radius(spec, w);
+            double r_draw = m->draw_radius[w] > 0.0 ? m->draw_radius[w] : r_phys;
+            s.wheel_susp[w] = (float)(r->last.hub[w] +
+                                      tyre_lift(cs->track, &m->wheel_hint[w], rv3(wc.x, wc.y, wc.z),
+                                                &R, r_draw, r_phys));
+        }
+        s.front_steer = r->last.steer;
+        ctx->lib = m->app->lib;
+        ctx->resolve_user = m->app;
+        ctx->overrides = m->anim.ov;
+        ctx->noverrides = caranim_update(&m->anim, &s, alpha, tick_hz);
+        obj_draw_node(ctx, dl, m->obj, &x, m->root);
+        ctx->noverrides = 0;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *root = ".", *track = "daytona", *car = "lotus", *carset = "cars67";
     const char *capture = NULL, *simexe = NULL;
     int cartype = 5, frames = 0;
     bool validation = false, demo = false, bootstrap = false;
+    CleanOptions copt = {5, -1, net_loop_lan(), false};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(argv[i], "--track") && i + 1 < argc) track = argv[++i];
@@ -590,6 +794,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--carset") && i + 1 < argc) carset = argv[++i];
         else if (!strcmp(argv[i], "--cartype") && i + 1 < argc) cartype = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bootstrap")) bootstrap = true;
+        else if (!strcmp(argv[i], "--ai") && i + 1 < argc) copt.nai = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--grid") && i + 1 < argc) copt.grid = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--net") && i + 1 < argc) {
+            const char *n = argv[++i];
+            copt.net = !strcmp(n, "internet") ? net_loop_internet() : net_loop_lan();
+        } else if (!strcmp(argv[i], "--latency") && i + 1 < argc) copt.net.latency = atof(argv[++i]) / 1000.0;
+        else if (!strcmp(argv[i], "--jitter") && i + 1 < argc) copt.net.jitter = atof(argv[++i]) / 1000.0;
+        else if (!strcmp(argv[i], "--loss") && i + 1 < argc) copt.net.loss = atof(argv[++i]) / 100.0;
         else if (!strcmp(argv[i], "--sim") && i + 1 < argc) {
             simexe = argv[++i];
             bootstrap = true; /* an explicit simulation executable selects the bootstrap */
@@ -598,8 +810,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--validation")) validation = true;
         else if (!strcmp(argv[i], "--demo")) demo = true;
         else {
-            fprintf(stderr, "usage: gpldrive [--root DIR] [--track NAME] [--car NAME --cartype N] "
-                            "[--bootstrap [--sim PATH]] [--frames N --capture out.png]\n");
+            fprintf(stderr, "usage: gpldrive [--root DIR] [--track NAME] [--car NAME --cartype N]\n"
+                            "                [--ai N] [--grid STALL] [--net lan|internet]\n"
+                            "                [--latency MS] [--jitter MS] [--loss PERCENT]\n"
+                            "                [--bootstrap [--sim PATH]] [--frames N --capture out.png]\n");
             return 2;
         }
     }
@@ -641,12 +855,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (copt.nai > GAME_MAX_CARS - 1)
+        copt.nai = GAME_MAX_CARS - 1;
+    if (bootstrap && copt.nai > 0)
+        copt.nai = 0; /* the bootstrap drives one car */
+    copt.autopilot = demo && !bootstrap;
     Sim sim = {0};
-    CleanSim clean = {0};
+    static CleanSim clean;
+    static CarModel models[CAR_TYPES];
     if (bootstrap) {
         if (!sim_spawn(&sim, simexe, root, track, cartype))
             return 1;
-    } else if (!clean_init(&clean, root, track, cartype)) {
+    } else if (!clean_init(&clean, root, track, cartype, &copt)) {
         lib_destroy(app.lib);
         return 1;
     }
@@ -681,11 +901,8 @@ int main(int argc, char **argv)
     DrawList hidden = {0}; /* parts facing away from the camera, for ray-traced shadows */
     CarAnim anim = {0};
     caranim_init(&anim, app.lib, carobj, car);
-    for (int w = 0; w < CAR_WHEELS && !bootstrap; w++) { /* tyre radius = forward extent */
-        const Obj3D *t = anim.tyre[w][0];
-        for (int k = 0; t && k < t->nverts; k++)
-            clean.draw_radius[w] = fmax(clean.draw_radius[w], fabs(t->verts[k].x));
-    }
+    if (!bootstrap)
+        tyre_radii(&anim, clean.draw_radius);
 
     /* Wait for the bootstrap to put the car on track; the clean engine is ready at init. */
     if (bootstrap) {
@@ -706,6 +923,10 @@ int main(int argc, char **argv)
     } else {
         printf("clean simulation: %d Hz ticks, %d Hz physics, extended profile\n",
                CLEAN_TICK_HZ, CLEAN_STEP_HZ);
+        if (copt.nai > 0)
+            printf("session: %d AI cars on a loopback link (latency %.0f ms, jitter %.0f ms, "
+                   "loss %.1f %%), you start from stall %d\n", copt.nai, copt.net.latency * 1000.0,
+                   copt.net.jitter * 1000.0, copt.net.loss * 100.0, clean.client.cfg.stall);
     }
 
     DriveState prev, cur;
@@ -717,6 +938,7 @@ int main(int argc, char **argv)
     }
     prev = cur;
     const double tick_hz = bootstrap ? 36.0 : CLEAN_TICK_HZ;
+    const double race_start = !bootstrap && clean.host_on ? clean.host.cfg.start_time : 0.0;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
     Uint64 cur_time = last, fps_t0 = last;
     int camera = getenv("GPLDRIVE_CAMERA") ? atoi(getenv("GPLDRIVE_CAMERA")) : 0;
@@ -801,7 +1023,8 @@ int main(int argc, char **argv)
         clutch = approach(clutch, keys[SDL_SCANCODE_SPACE] ? 1.0f : 0.0f, 6.0f, dt);
         uint32_t demo_buttons = 0;
         if (demo) { /* autopilot for tests: first gear, throttle, shift up near the limiter */
-            float t = (float)(cur.tick / tick_hz);
+            /* timeline relative to the race start (clutch out 1.5 s before it when alone) */
+            float t = (float)(cur.tick / tick_hz - race_start) + (race_start > 0.0 ? 1.5f : 0.0f);
             static float shift_at = 0.0f;
             clutch = t < 1.5f ? 1.0f : t < 2.5f ? 1.0f - (t - 1.5f) : 0.0f;
             throttle = t < 1.5f ? 0.3f : 0.8f;
@@ -824,6 +1047,9 @@ int main(int argc, char **argv)
         in.shift_up = (keys[SDL_SCANCODE_A] || (demo_buttons & SIMLINK_SHIFT_UP)) != 0;
         in.shift_down = (keys[SDL_SCANCODE_Z] || (demo_buttons & SIMLINK_SHIFT_DOWN)) != 0;
         const ControlsGates gates = {true, true, false};
+        double session_t = bootstrap ? 0.0 : clean.client.time;
+        if (!bootstrap && session_t < race_start)
+            in.brake = 1.0; /* held on the grid until the start; gear and clutch are free */
         float alpha;
         if (bootstrap) {
             SimLinkControls *c = &sim.link->controls;
@@ -842,15 +1068,13 @@ int main(int argc, char **argv)
             }
             alpha = fminf(1.0f, (float)(now - cur_time) / (float)freq * (float)tick_hz);
         } else {
-            const ControlsInput *inputs[WORLD_MAX_CARS] = {NULL};
-            inputs[0] = &in;
-            int ran = race_world_advance(&clean.world, dt, 16, inputs, &gates);
+            int ran = clean_advance(&clean, dt, &in, &gates);
             if (ran > 0) {
                 prev = cur;
                 clean_publish(&clean, 1.0, &cur);
                 cur_time = now;
             }
-            alpha = (float)race_world_alpha(&clean.world);
+            alpha = (float)game_client_alpha(&clean.client);
         }
         /* draw between the last two ticks (the bootstrap's link snapshots, the clean world's) */
         Xform pa = pose_xform(&prev), pb = pose_xform(&cur);
@@ -925,6 +1149,10 @@ int main(int argc, char **argv)
         /* The "shadow" entry point (a dark textured card fixed in the car frame) is not drawn:
          * it tilts with the body and cuts into the track; shadows come from the lighting. */
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
+        if (!bootstrap)
+            draw_remotes(&clean, models, app.vkr, carset, &ctx, &dl, eye, alpha, tick_hz);
+        ctx.lib = app.lib;
+        ctx.resolve_user = &app;
         ctx.noverrides = 0;
         ctx.hidden = NULL;
         uint32_t hidden_start = hidden.count ? dl.count : 0;
@@ -976,10 +1204,19 @@ int main(int argc, char **argv)
         fps++;
         if (now - fps_t0 > freq / 4) {
             char title[256];
+            char status[64] = "";
+            if (!bootstrap && clean.host_on) {
+                double to_go = race_start - clean.client.time;
+                if (to_go > 0.0)
+                    snprintf(status, sizeof status, "START IN %.0f  -  ", ceil(to_go));
+                else
+                    snprintf(status, sizeof status, "P%d/%d  -  ", clean_position(&clean),
+                             clean.client.remotes.n + 1);
+            }
             snprintf(title, sizeof title,
-                     "gpldrive - %5.1f km/h  %5.0f rpm  gear %s  thr %3.0f%%  brk %3.0f%%  steer %+4.2f  "
+                     "gpldrive - %s%5.1f km/h  %5.0f rpm  gear %s  thr %3.0f%%  brk %3.0f%%  steer %+4.2f  "
                      "clutch %3.0f%%  -  %d fps",
-                     cur.speed * 3.6f, cur.rpm,
+                     status, cur.speed * 3.6f, cur.rpm,
                      cur.gear < 0 ? "R" : cur.gear == 0 ? "N" : (char[2]){(char)('0' + cur.gear), 0},
                      cur.throttle * 100.0f, cur.brake * 100.0f, cur.steer, cur.clutch * 100.0f,
                      (int)(fps * freq / (now - fps_t0)));
@@ -993,6 +1230,7 @@ int main(int argc, char **argv)
         sim_stop(&sim);
     else
         clean_free(&clean);
+    car_models_free(models);
     drawlist_free(&dl);
     drawlist_free(&hidden);
     vkr_destroy(app.vkr);

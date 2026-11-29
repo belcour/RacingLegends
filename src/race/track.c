@@ -419,9 +419,17 @@ Track *track_load(const char *name)
     return t;
 }
 
-/* track.ini [ starting_grid_0 ] stall_0 = dlong dlat (metres) — the original's starting grid. */
 bool track_grid_stall0(const char *name, double *dlong, double *dlat)
 {
+    return track_grid_stall(name, 0, dlong, dlat);
+}
+
+/* track.ini [ starting_grid_0 ] stall_K = dlong dlat (metres) — the original's starting grid. */
+bool track_grid_stall(const char *name, int stall, double *dlong, double *dlat)
+{
+    char key[24];
+    snprintf(key, sizeof key, "stall_%d", stall);
+    size_t klen = strlen(key);
     char path[256];
     snprintf(path, sizeof path, "tracks/%s/track.ini", name);
     uint8_t *data;
@@ -442,7 +450,8 @@ bool track_grid_stall0(const char *name, double *dlong, double *dlat)
             line++;
         if (*line == '[')
             in_grid = strstr(line, "starting_grid_0") != NULL;
-        else if (in_grid && !strncmp(line, "stall_0", 7)) {
+        else if (in_grid && !strncmp(line, key, klen) &&
+                 (line[klen] == ' ' || line[klen] == '\t' || line[klen] == '=')) {
             char *eq = strchr(line, '=');
             ok = eq && sscanf(eq + 1, "%lf %lf", dlong, dlat) == 2;
         }

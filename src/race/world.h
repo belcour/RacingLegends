@@ -63,8 +63,17 @@ typedef struct WorldCarInfo {
     double tow_dv;               /* the slipstream's speed reduction this tick */
 } WorldCarInfo;
 
+/* A car simulated elsewhere (remote player, server AI) that only matters for the slipstream:
+ * the caller refreshes these before each tick (in the original every car, local or tracked,
+ * is in the running order the slipstream walks). */
+typedef struct WorldExtraCar {
+    double dlong, dlat, vair;
+} WorldExtraCar;
+
 typedef struct RaceWorld {
     RaceWorldConfig cfg;
+    int nextra;
+    WorldExtraCar extra[WORLD_MAX_CARS];
     int ncars;
     int player;                  /* index of the player's car, −1 = none */
     Car *car[WORLD_MAX_CARS];

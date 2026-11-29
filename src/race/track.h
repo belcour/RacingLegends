@@ -109,6 +109,8 @@ Track *track_load(const char *name);
 Track *track_load_mem(const uint8_t *data, size_t size, const char *name);
 /* Read grid stall 0 from `tracks/<name>/track.ini` (metres); false when absent/malformed. */
 bool track_grid_stall0(const char *name, double *dlong, double *dlat);
+/* Grid stall `stall` (0 = pole) from the same section. */
+bool track_grid_stall(const char *name, int stall, double *dlong, double *dlat);
 void track_free(Track *t);
 
 /* Track length in metres (the dlong period). */

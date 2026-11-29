@@ -37,6 +37,12 @@ file(GLOB GPLRACE_SOURCES CONFIGURE_DEPENDS src/race/*.c)
 add_library(gplrace STATIC ${GPLRACE_SOURCES})
 target_link_libraries(gplrace PUBLIC gplcore)
 
+# Sessions: network messages/transports (src/net) and the host/client of a race with remote
+# cars and AI (src/game). Headless like gplrace.
+file(GLOB GPLGAME_SOURCES CONFIGURE_DEPENDS src/net/*.c src/game/*.c)
+add_library(gplgame STATIC ${GPLGAME_SOURCES})
+target_link_libraries(gplgame PUBLIC gplrace)
+
 # Tests: one executable per tests/**/test_*.c. Tests needing game data read GPL_DIR and exit
 # with 77 (skipped) when it is not set.
 enable_testing()
@@ -45,7 +51,7 @@ foreach(src ${GPL_TESTS})
   get_filename_component(name ${src} NAME_WE)
   add_executable(${name} ${src})
   target_include_directories(${name} PRIVATE tests)
-  target_link_libraries(${name} PRIVATE gplrace)
+  target_link_libraries(${name} PRIVATE gplgame)
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
@@ -99,4 +105,4 @@ target_link_libraries(gplview PRIVATE gplrender)
 # Drive a car: Vulkan front end + the clean gplrace engine (--bootstrap: the 32-bit gplsim).
 add_executable(gpldrive tools-src/gpldrive.c)
 pkg_check_modules(SDL3_TTF REQUIRED IMPORTED_TARGET sdl3-ttf)
-target_link_libraries(gpldrive PRIVATE gplrender gplrace PkgConfig::SDL3_TTF)
+target_link_libraries(gpldrive PRIVATE gplrender gplgame PkgConfig::SDL3_TTF)

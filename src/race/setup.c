@@ -107,22 +107,6 @@ void setup_default(Setup *s, int car_type, int level, const SetupGearDefaults *g
 
 /* ---- STGP ----------------------------------------------------------------------------------- */
 
-static void wr_u32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
-}
-
-static void wr_f32(uint8_t *p, double v)
-{
-    float f = (float)v;
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    wr_u32(p, u);
-}
-
 /* One direction of 0x4892c0's field walk: floats/ints in file order. */
 typedef struct Walk {
     uint8_t *w;                 /* write cursor (encode) */
@@ -136,7 +120,7 @@ static void walk_f(Walk *k, double *v, int n)
         if (k->r)
             v[i] = rd_f32(k->r + k->pos);
         else
-            wr_f32(k->w + k->pos, v[i]);
+            wr_f32(k->w + k->pos, (float)v[i]);
     }
 }
 

@@ -68,7 +68,15 @@ The drivable Vulkan front end uses the clean engine by default (extended profile
 gpldrive --root ..                                      # keyboard driving on Daytona
 gpldrive --root .. --demo --frames 3 --capture out.png  # scripted capture
 gpldrive --root .. --bootstrap                          # original 36 Hz gplsim serve path
+gpldrive --root .. --ai 9 --net internet                # 9 AI opponents, 60 ms ± 20 ms, 2 % loss
+gpldrive --root .. --ai 0                               # alone
 ```
+
+Opponents (`--ai N`, default 5) are AI cars run by a local host and seen by your game only as
+remote cars over a loopback network link (`--net lan|internet`, or `--latency MS --jitter MS
+--loss PERCENT`), the same way a LAN or internet race works. You start behind them (`--grid
+STALL` to choose); the race starts after a short countdown (window title), then the title shows
+your position. `--demo` lets the AI drive your car.
 
 The bootstrap needs `build/sim32/gplsim` (see `docs/RE_WORKFLOW.md`); the clean path does not.
 

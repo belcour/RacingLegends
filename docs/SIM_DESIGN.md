@@ -91,6 +91,8 @@ oracle harness (`gplsim diff`). Ownership notes and on-disk/original layouts go 
 | `track_collide.[ch]` | the track as `CollideGeomFn` for car bodies (road groups + wall solids) | 0x4650f0, 0x462f40 |
 | `world.[ch]` | multi-car tick, running order, slipstream, collision hook | 0x452480, 0x46bed0, 0x4a4a20 |
 | `damage.[ch]` | impact → suspension/body/engine/leak damage, fire delay | 0x44fac0, 0x450690 |
+| `remote.[ch]` | pose tracker of a car simulated elsewhere: derivatives from samples, dead reckoning, ride-height clamp, hardness | 0x499140, 0x498ce0, 0x499300 |
+| `ai.[ch]` | clean AI driver (not the original's): speed plan from curvature/bank, pure pursuit + yaw-rate loop, traffic, launch, recovery | – |
 | `sim.[ch]` | profiles, tick/step scheduler, integer slow clock, snapshots for interpolation | – |
 | `options.h` | `RaceModelOptions`: extended-profile model switches (zero = classic) | – |
 | `surface.h` | road query interface (plane + surface kind at a point, chassis-fixed wheel probes) | 0x4708e0 |
@@ -143,6 +145,10 @@ described in `ARCHITECTURE.md`.
 `gplcar --track daytona` runs the clean car on the clean track with the collision world attached
 (road groups and wall solids for body spheres, tyre planes from `RaceSurface`). Collisions with
 walls and cars, slipstream, damage events and multi-car `RaceWorld` ticks are unit-tested.
+Extended-profile fix: the driving aids read the tyres' mean slip of the last tick; with the slow
+models on a slower clock than the ticks the sums were not yet averaged (the traction aid cut the
+throttle until the engine bogged down at 144 Hz). `car_controls_tick` now averages itself when
+the slow update has not run (classic unchanged: it runs every tick).
 `gpldrive` now drives with this engine by default (extended profile, 144 Hz ticks / 1152 Hz
 physics, wall-clock paced through `race_world_advance()`); `--bootstrap` keeps the old 36 Hz
 `gplsim serve` path for comparison. The remaining work is the AI controller and automatic
@@ -184,3 +190,32 @@ values (2411 mm, 1523 mm, 62 % rear without fuel, 0.317/0.343 m, DFV 406 hp @ 89
 Physics rates of other simulators, for context: iRacing 360 Hz with two force evaluations per
 step (same lineage as GPL's 288 Hz Heun), Assetto Corsa 333 Hz, rFactor ≈400 Hz, Project
 CARS/AMS2 600 Hz.
+
+## 9. Sessions: remote cars and AI opponents (`src/net/`, `src/game/`)
+
+A race is a set of machines, each simulating its own cars and seeing the others' as remote cars,
+like the original (pose trackers, ARCHITECTURE "Remote/AI cars on the client"). The same code path
+serves single player, LAN and internet:
+
+* `net/net.[ch]`: little-endian messages (`NET_MSG_CAR`: id, type, gear, flags, 36 Hz tick,
+  position, quaternion, plus presentation fields) and a datagram `NetTransport`. The loopback
+  transport delivers inside one process with latency, jitter (reordering) and loss from a seed;
+  a UDP transport will live in `src/platform/`.
+* `game/remotes.[ch]`: remote cars from samples → `RemoteTracker` → passive hulls in the local
+  `CollideWorld` (local cars hit them; their own spheres are skipped, `CollideCar.passive`),
+  advanced over the sub-steps with the tracker velocity; on contact a proxy rigid body takes
+  over (client) until 0.6 s without car contact; their track position and speed feed the local
+  slipstream (`RaceWorld.extra`).
+* `game/host.[ch]`: the server. AI cars are full clean cars (classic 36/288 Hz) driven by
+  `race/ai`; human players are remote cars there. Samples of every AI car go out every tick
+  (36 Hz). Wrecked/stuck AI cars are re-placed on the racing line once the road behind is clear
+  (`NET_CAR_RESET`, repeated so a lost sample does not look like a jump).
+* `game/client.[ch]`: the player's car (any profile) plus remote cars; sends the player's sample
+  once per session tick; optional autopilot (`race/ai`) for tests and `gpldrive --demo`.
+
+Clocks: every machine runs the session clock in its own ticks; samples carry 36 Hz ticks; the
+tracker accepts fractional ticks so a 144 Hz client dead-reckons at its own rate. Verified by
+`tests/game/test_session.c` (three AI + autopilot over the internet preset, 150 s: every car
+laps; client view of the AI 0.31 m mean / 0.96 m max with 2 % loss) and `tests/race/test_remote.c`.
+TODO: clock synchronisation and a join/handshake for real networks; the original's AI and its
+rigid-body car model; AI pace (Daytona laps ≈ 75 s, below what a good human does).
