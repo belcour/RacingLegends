@@ -211,6 +211,8 @@ typedef struct CleanSim {
     CollideWorld *cw;
     CollideRaceLink link;
     int cam_hint;
+    int wheel_hint[CAR_WHEELS];
+    double draw_radius[CAR_WHEELS]; /* radius of the drawn tyre models (0 = physics radius) */
 } CleanSim;
 
 static void clean_free(CleanSim *cs)
@@ -276,6 +278,33 @@ static bool clean_init(CleanSim *cs, const char *root, const char *name, int car
     return true;
 }
 
+/* Presentation only. The physics tyre runs on the .trk surface *with* its bump profile (Daytona:
+ * −84..+29 mm), deflects into it (17-20 mm at rest, more under load), and the 3DO tyres are a
+ * few mm smaller than the physics radius; the drawn 3DO road has no bumps (it matches the .trk
+ * surface without them to ~1 mm). Drawn at the physical wheel centre the rigid tyre therefore
+ * sinks into the drawn road in dips and under load. While the physical tyre touches the road,
+ * move the drawn wheel along the chassis z axis so its tyre rests on the drawn road; airborne
+ * wheels stay where the physics puts them, but never below the drawn road. */
+#define TYRE_LIFT_MAX 0.15 /* m: bump range (−84 mm) plus deflection and model size */
+
+static double clean_tyre_lift(CleanSim *cs, const Car *car, const CarView *v, const RM3 *R, int w)
+{
+    RV3 c = v->wheel_pos[w];
+    TrackPos p;
+    if (!track_locate(cs->track, c.x, c.y, &cs->wheel_hint[w], &p))
+        return 0.0;
+    double up = R->m[0][2] * p.normal.x + R->m[1][2] * p.normal.y + R->m[2][2] * p.normal.z;
+    if (up < 0.5)
+        return 0.0;                                   /* on its side or upside down */
+    double r_draw = cs->draw_radius[w] > 0.0 ? cs->draw_radius[w] : car->tyre[w].rec->radius;
+    double h_phys = (c.z - p.z_bump) * p.normal.z;   /* above the physics road */
+    double h_draw = (c.z - p.z) * p.normal.z;        /* above the drawn road */
+    double lift = r_draw - h_draw;
+    if (h_phys >= car->tyre[w].rec->radius + 0.005)
+        lift = fmax(lift, 0.0);                       /* airborne: only prevent sinking */
+    return r_clamp(lift / up, -TYRE_LIFT_MAX, TYRE_LIFT_MAX);
+}
+
 /* Publish the latest (or interpolated) tick into the presentation state. */
 static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
 {
@@ -315,7 +344,8 @@ static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
         /* FUN_004a20d0 + FUN_0049fc50: hub offset = travel clamped to ±0.2 m plus the slider's
          * joint origin z (body record +0x4c), as the bootstrap publishes it */
         double travel = r_clamp(v.travel[i], -0.2, 0.2);
-        s->wheel_susp[i] = (float)(travel + car->mb.body[car->slider_body[i]].origin.z);
+        s->wheel_susp[i] = (float)(travel + car->mb.body[car->slider_body[i]].origin.z +
+                                   clean_tyre_lift(cs, car, &v, &R, i));
     }
     s->front_steer = (float)v.wheel_steer[0]; /* the dashboard angle (LF hub) */
 }
@@ -651,6 +681,11 @@ int main(int argc, char **argv)
     DrawList hidden = {0}; /* parts facing away from the camera, for ray-traced shadows */
     CarAnim anim = {0};
     caranim_init(&anim, app.lib, carobj, car);
+    for (int w = 0; w < CAR_WHEELS && !bootstrap; w++) { /* tyre radius = forward extent */
+        const Obj3D *t = anim.tyre[w][0];
+        for (int k = 0; t && k < t->nverts; k++)
+            clean.draw_radius[w] = fmax(clean.draw_radius[w], fabs(t->verts[k].x));
+    }
 
     /* Wait for the bootstrap to put the car on track; the clean engine is ready at init. */
     if (bootstrap) {

@@ -536,6 +536,10 @@ composite (two groups touched → two contacts). The planes are evaluated at the
 (x, y) and **reused unchanged in the corrector** (`FUN_004735b0`). The original computes section
 lengths in float and bumps from `round(dlong·5)`/`round(dlat·5)`; 23 of 100000 random samples land
 on a rounding boundary and differ by ≤ 6.5 mm in the clean double calculation.
+The drawn track 3DO has no bumps: at the Daytona grid its road is z 0.030 m where the `.trk`
+surface is 0.031 m without bumps and 0.048 m with them (bumps along dlat 9 m: −84…+29 mm). A
+wheel drawn at its physical centre therefore sinks into or floats above the drawn road;
+`gpldrive` puts touching tyres on the drawn road (presentation only).
 TODO(verify): the grid-stall lateral copy at pose +0x40 (0 for the player in `gplsim`) in a real
 game session, and 3DO `T<collision` objects near the track.
 
