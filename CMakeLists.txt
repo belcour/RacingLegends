@@ -96,7 +96,7 @@ target_link_libraries(gplcar PRIVATE gplrace)
 add_executable(gplview tools-src/gplview.c)
 target_link_libraries(gplview PRIVATE gplrender)
 
-# Drive a car: Vulkan front end + the 32-bit simulation process (build/sim32/gplsim).
+# Drive a car: Vulkan front end + the clean gplrace engine (--bootstrap: the 32-bit gplsim).
 add_executable(gpldrive tools-src/gpldrive.c)
 pkg_check_modules(SDL3_TTF REQUIRED IMPORTED_TARGET sdl3-ttf)
-target_link_libraries(gpldrive PRIVATE gplrender PkgConfig::SDL3_TTF)
+target_link_libraries(gpldrive PRIVATE gplrender gplrace PkgConfig::SDL3_TTF)

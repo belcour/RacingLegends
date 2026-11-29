@@ -256,6 +256,24 @@ void race_world_tick(RaceWorld *w, const ControlsInput *const in[], const Contro
     }
 }
 
+int race_world_advance(RaceWorld *w, double wall_dt, int max_ticks,
+                       const ControlsInput *const in[], const ControlsGates *gates)
+{
+    double tick_dt = 1.0 / w->cfg.sim.tick_hz;
+    int n = 0;
+    w->accum += wall_dt > 0.0 ? wall_dt : 0.0;
+    while (w->accum >= tick_dt && n < max_ticks) {
+        race_world_tick(w, in, gates);
+        w->accum -= tick_dt;
+        n++;
+    }
+    if (w->accum >= tick_dt)
+        w->accum = fmod(w->accum, tick_dt); /* dropped backlog */
+    return n;
+}
+
+double race_world_alpha(const RaceWorld *w) { return w->accum * w->cfg.sim.tick_hz; }
+
 void race_world_view(const RaceWorld *w, int car, double alpha, CarView *out)
 {
     /* reuse race/sim's interpolation through a temporary single-car view pair */

@@ -29,7 +29,7 @@ the user's original game data and contains no original code or assets. See
 | M2 ✅ | Vulkan renderer + viewer | SDL3 window, Vulkan device, texture/mip upload, the 8 poly types, fog, 2D blits. `gplview` free-camera track and car viewer (2D blits, sprites (op 03), colormap colours, per-car texture slots still to do) |
 | M3 | Track model | Track geometry/sections, surface types, `.lp` racing lines, cameras (`.cam`), trackside objects |
 | M4 | Replay playback | Parse `.rpy`, play back car positions on the track. Exercises the track model and car rendering with no physics needed |
-| M5 | Physics | Car model (`.ini`/`.pbf` car data, tyres, suspension, engine, gearbox), fixed timestep loop. **Differential tests**: original-vs-port results on recorded inputs. In progress: clean rewrite in `src/race/` (`docs/SIM_DESIGN.md`) with a classic profile (original, oracle-tested) and an opt-in extended profile (higher step rates, new dynamics from the realism roadmap); `gplsim diff <module>` harness. Done: all car modules, whole car (`car.c`, diff car at float-rounding level per tick), scheduler (`sim.c`), headless `gplcar`. Next: clean car on the clean track (M3), collisions, gpldrive on the clean sim |
+| M5 | Physics | Car model (`.ini`/`.pbf` car data, tyres, suspension, engine, gearbox), fixed timestep loop. **Differential tests**: original-vs-port results on recorded inputs. Clean rewrite in `src/race/` (`docs/SIM_DESIGN.md`) with a classic profile (original, oracle-tested) and an opt-in extended profile (higher step rates, new dynamics from the realism roadmap); `gplsim diff <module>` harness. Done: all car modules, whole car (`car.c`, diff car at float-rounding level per tick), scheduler (`sim.c`), clean Daytona track model + wheel probes, collision system, multi-car world, slipstream, damage, headless `gplcar --track`, and `gpldrive` on the clean engine (bootstrap kept behind `--bootstrap`). Next: AI controller, automatic other-car proxy bodies |
 | M6 | Input & driving | Keyboard/joystick/wheel via SDL3, force feedback via SDL haptics. First playable lap |
 | M7 | AI & race logic | AI drivers on `.lp` lines, race weekend flow, flags, pits, damage |
 | M8 | Front-end | Layout/widget toolkit, all menus, player profiles, setups, seasons |
@@ -60,8 +60,10 @@ system, engine and gearbox (`gplsim serve`), shown and driven live in `gpldrive`
 end, shared-memory link `src/sim/simlink.h`), with wheel and suspension animation. The
 renderer is deferred (visibility buffer → configurable G-buffer → shading) with a
 procedural atmosphere sky and ray-traced lighting (sun + sky, 1 spp), the base for
-PBR (`docs/MODERNIZATION.md` §3). Not yet: driver animation, HUD, sound, other cars, race
-logic, menus, PBR materials/lighting.
+PBR (`docs/MODERNIZATION.md` §3). The clean `gplrace` modules are oracle-tested; `gpldrive`
+now drives with them by default on Daytona (144/1152 Hz, collisions), and `--bootstrap` keeps
+the shared-memory link above for comparison. Not yet: driver animation, HUD, sound, other cars,
+race logic, menus, PBR materials/lighting.
 
 **Phase 2, reimplementation.** Module by module, the translated code is replaced by clean,
 portable C (`src/race/`, `src/ui/`, …), diff-tested against the translated version, which

@@ -85,6 +85,12 @@ int race_world_add_car(RaceWorld *w, const CarInit *init);
 /* One control tick. in[i] / gates may be NULL (idle inputs, driving gates). */
 void race_world_tick(RaceWorld *w, const ControlsInput *const in[], const ControlsGates *gates);
 
+/* Real-time callers feed wall time to race_world_advance(): whole ticks only, at most max_ticks
+ * (the rest of a stall's backlog is dropped), with race_world_alpha() for interpolation. */
+int race_world_advance(RaceWorld *w, double wall_dt, int max_ticks,
+                       const ControlsInput *const in[], const ControlsGates *gates);
+double race_world_alpha(const RaceWorld *w);
+
 double race_world_time(const RaceWorld *w);
 void race_world_view(const RaceWorld *w, int car, double alpha, CarView *out);
 

@@ -54,10 +54,23 @@ Paths are game-relative, and each component is matched case-insensitively.
 gplcar                                   # Lotus on a flat plane, classic profile (36 Hz / 288 Hz)
 gplcar --extended 144 1152               # extended profile: 144 Hz ticks, 1152 Hz physics
 gplcar --extended 144 1152 --carry original --throttle 0.5 --steer 0.1 --time 20
+gplcar --root .. --track daytona --time 12 --throttle 0.6
 ```
 
-Scripted driver: idle, first gear, throttle with auto-shift, brake. Needs no game data. See
-`docs/SIM_DESIGN.md` for the profiles.
+Scripted driver: idle, first gear, throttle with auto-shift, brake. The flat-plane cases need no
+game data; `--track` loads the installed track and runs the car with the clean collision world
+(road groups, walls, car hulls). See `docs/SIM_DESIGN.md` for the profiles.
+
+The drivable Vulkan front end uses the clean engine by default (extended profile, 144 Hz ticks /
+1152 Hz physics):
+
+```sh
+gpldrive --root ..                                      # keyboard driving on Daytona
+gpldrive --root .. --demo --frames 3 --capture out.png  # scripted capture
+gpldrive --root .. --bootstrap                          # original 36 Hz gplsim serve path
+```
+
+The bootstrap needs `build/sim32/gplsim` (see `docs/RE_WORKFLOW.md`); the clean path does not.
 
 ## Reverse-engineering setup
 

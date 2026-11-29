@@ -86,9 +86,14 @@ oracle harness (`gplsim diff`). Ownership notes and on-disk/original layouts go 
 | `tyre.[ch]` | tyre force law, thermal model, surface materials, wheel contact geometry | 0x4ab2e0, 0x4abbf0, 0x49da40 |
 | `mbody.[ch]` | generic articulated multibody (momentum ABA, Heun) | 0x4af000–0x4b4fff |
 | `car.[ch]` | assembles one car: bodies, force elements, drivetrain, contacts; `car_step(dt)` | 0x49e990, 0x49fcf0, 0x4a4a20 |
+| `track.[ch]`, `track_contact.c`, `track_data.c` | `.trk` geometry, locate/point, bumps, road groups and probe contacts, `RaceSurface` | 0x45f400–0x467100, 0x4650f0 |
+| `collide.[ch]` | car shapes, sphere/box tests, penalty contacts, proxy bodies, impact events, `CollideWorld` + `CollideRaceLink` | 0x46f9f0–0x474ee0, 0x4e3db0–0x4e4d10 |
+| `track_collide.[ch]` | the track as `CollideGeomFn` for car bodies (road groups + wall solids) | 0x4650f0, 0x462f40 |
+| `world.[ch]` | multi-car tick, running order, slipstream, collision hook | 0x452480, 0x46bed0, 0x4a4a20 |
+| `damage.[ch]` | impact → suspension/body/engine/leak damage, fire delay | 0x44fac0, 0x450690 |
 | `sim.[ch]` | profiles, tick/step scheduler, integer slow clock, snapshots for interpolation | – |
 | `options.h` | `RaceModelOptions`: extended-profile model switches (zero = classic) | – |
-| `surface.h` | road query interface (plane + surface kind at a point) | 0x4708e0 |
+| `surface.h` | road query interface (plane + surface kind at a point, chassis-fixed wheel probes) | 0x4708e0 |
 
 The road is an interface (`surface.h`) so the car can run on a flat test plane, on the clean
 track model once M3 lands, or — inside `gplsim` — on the original's translated track module for
@@ -123,14 +128,25 @@ whole-car differential tests.
 * Per `AGENTS.md` §2, commits that claim fidelity say which test shows it and with what
   deviation.
 
-## 7. Status (2026-11-27)
+## 7. Status (2026-11-29)
 
 All modules above exist and pass their unit tests and differential tests. The whole car
 (`gplsim diff car`, Lotus at Daytona, contact planes recorded from the original) matches the
 original per tick at float-rounding level (position 1.8e-4 m at ~600 m, engine 5e-7 relative)
-and stays within 5e-4 m over 250 free-running ticks on the original's inputs. Not yet done:
-the clean car on the clean track model (M3), collisions with walls and cars, slipstream sources,
-damage events, gpldrive on the clean simulation (simlink at the extended tick rate).
+and stays within 5e-4 m over 250 free-running ticks on the original's inputs. The clean car also
+runs on the clean Daytona model through `RaceSurface.query_probe` (fourth `diff car` case:
+position ≤ 1.9e-4 m over 359 ticks; a larger drivetrain tolerance of 0.02 rad/s absorbs the
+original's float road-plane offsets). `gplsim diff track` compares the loader, geometry, locate,
+bumps and wheel contacts over 100000 random points; `gplsim diff collide` and `diff damage` are
+described in `ARCHITECTURE.md`.
+
+`gplcar --track daytona` runs the clean car on the clean track with the collision world attached
+(road groups and wall solids for body spheres, tyre planes from `RaceSurface`). Collisions with
+walls and cars, slipstream, damage events and multi-car `RaceWorld` ticks are unit-tested.
+`gpldrive` now drives with this engine by default (extended profile, 144 Hz ticks / 1152 Hz
+physics, wall-clock paced through `race_world_advance()`); `--bootstrap` keeps the old 36 Hz
+`gplsim serve` path for comparison. The remaining work is the AI controller and automatic
+other-car proxy bodies.
 
 Rate findings: classic vs 4× steps differ by 2 cm over 2 s of cornering (error against a 16×
 reference 2.5 cm at 1×, 0.45 cm at 4×). In the whole car the second-order carry-over changes

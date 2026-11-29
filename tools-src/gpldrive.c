@@ -1,7 +1,9 @@
-/* gpldrive: drive the player's car on a track, with the original simulation running in the
- * 32-bit gplsim process (shared-memory link, src/sim/simlink.h).
+/* gpldrive: drive the player's car on a track. The default engine is the clean, portable
+ * gplrace simulation (extended profile, 144 Hz control ticks / 1152 Hz physics); `--bootstrap`
+ * runs the original translated simulation in the 32-bit gplsim process instead (shared-memory
+ * link, src/sim/simlink.h).
  *
- *   gpldrive [--root DIR] [--track daytona] [--car lotus --cartype 5] [--sim PATH]
+ *   gpldrive [--root DIR] [--track daytona] [--car lotus --cartype 5] [--bootstrap] [--sim PATH]
  *            [--frames N --capture out.png] [--validation] [--demo (autopilot, for tests)]
  *
  * Keys: Up = throttle, Down = brake, Left/Right = steer, A = shift up, Z = shift down,
@@ -37,6 +39,11 @@
 #include "core/fs.h"
 #include "assets/bitmap.h"
 #include "assets/library.h"
+#include "race/collide.h"
+#include "race/sim.h"
+#include "race/track.h"
+#include "race/track_collide.h"
+#include "race/world.h"
 #include "scene/objdraw.h"
 #include "scene/trackdraw.h"
 #include "render/vkr.h"
@@ -150,8 +157,10 @@ static bool sim_spawn(Sim *s, const char *exe, const char *root, const char *tra
 
 static bool sim_alive(Sim *s)
 {
+    if (s->pid <= 0) /* the clean engine runs in this process */
+        return true;
     int status;
-    return s->pid > 0 && waitpid(s->pid, &status, WNOHANG) == 0;
+    return waitpid(s->pid, &status, WNOHANG) == 0;
 }
 
 static void sim_stop(Sim *s)
@@ -183,6 +192,146 @@ static bool sim_read(Sim *s, SimLinkState *out)
             return true;
     }
     return false;
+}
+
+/* ---- clean simulation ---------------------------------------------------------------------
+ * The same state record the bootstrap publishes is filled from RaceWorld/CarView, so the
+ * renderer, animation and camera code are shared by both engines. */
+#define CLEAN_TICK_HZ 144
+#define CLEAN_STEP_HZ 1152
+
+typedef SimLinkState DriveState;
+
+typedef struct CleanSim {
+    RaceWorld world;
+    Track *track;
+    TrackSurface surface;
+    TrackCollideGeom geom;
+    TrackLocator locator;
+    CollideWorld *cw;
+    CollideRaceLink link;
+    int cam_hint;
+} CleanSim;
+
+static void clean_free(CleanSim *cs)
+{
+    race_world_free(&cs->world);
+    free(cs->cw);
+    track_free(cs->track);
+    memset(cs, 0, sizeof *cs);
+}
+
+static bool clean_init(CleanSim *cs, const char *root, const char *name, int cartype)
+{
+    memset(cs, 0, sizeof *cs);
+    fs_set_root(root);
+    cs->track = track_load(name);
+    if (!cs->track)
+        return false;
+    double dl = 4004.30, dt = 9.5, heading = 0.0; /* Daytona stall 0, as gplsim's START_* */
+    const char *start = getenv("GPLSIM_START"); /* "dlong,dlat" in metres, as the bootstrap */
+    if (start && sscanf(start, "%lf,%lf", &dl, &dt) != 2)
+        fprintf(stderr, "gpldrive: bad GPLSIM_START=%s\n", start);
+    if (!start && !track_grid_stall0(name, &dl, &dt))
+        fprintf(stderr, "gpldrive: no grid stall 0 in track.ini, starting at %.2f %.2f\n", dl, dt);
+    RV3 pos;
+    if (!track_place(cs->track, dl, dt, &pos, &heading)) {
+        fprintf(stderr, "gpldrive: cannot place the car on %s\n", name);
+        clean_free(cs);
+        return false;
+    }
+    track_surface_init(&cs->surface, cs->track);
+    track_locator_init(&cs->locator, cs->track);
+    track_collide_geom_init(&cs->geom, cs->track);
+    cs->cw = malloc(collide_world_size());
+    if (!cs->cw) {
+        clean_free(cs);
+        return false;
+    }
+    collide_world_init(cs->cw, track_collide_geom, &cs->geom);
+
+    CarInit init = {0};
+    init.type = cartype;
+    init.level = 0;
+    init.position = pos;
+    init.yaw = heading;
+    init.surface = track_surface(&cs->surface);
+    init.controls.auto_shift = true;
+    init.controls.low_speed_steer = true;
+    init.controls.steer_nonlinearity = 0.4;
+    init.seed = 1;
+
+    RaceWorldConfig cfg = {0};
+    cfg.sim = race_sim_extended(CLEAN_TICK_HZ, CLEAN_STEP_HZ);
+    cfg.track_length = track_length(cs->track);
+    cfg.locate = track_world_locate;
+    cfg.locate_user = &cs->locator;
+    cfg.collide = collide_race_step;
+    cfg.collide_user = &cs->link;
+    if (!race_world_init(&cs->world, &cfg) || race_world_add_car(&cs->world, &init) != 0 ||
+        !collide_race_attach(&cs->link, cs->cw, cs->world.car, cs->world.ncars, cs->world.player)) {
+        clean_free(cs);
+        return false;
+    }
+    return true;
+}
+
+/* Publish the latest (or interpolated) tick into the presentation state. */
+static void clean_publish(CleanSim *cs, double alpha, DriveState *s)
+{
+    RaceWorld *w = &cs->world;
+    int p = w->player;
+    Car *car = w->car[p];
+    CarView v;
+    race_world_view(w, p, alpha, &v);
+    RM3 R = rquat_to_m3(v.rot);
+    memset(s, 0, sizeof *s);
+    s->tick = (uint32_t)w->ticks;
+    s->pos[0] = (float)v.pos.x;
+    s->pos[1] = (float)v.pos.y;
+    s->pos[2] = (float)v.pos.z;
+    s->vel[0] = (float)v.vel.x;
+    s->vel[1] = (float)v.vel.y;
+    s->vel[2] = (float)v.vel.z;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            s->rot[r * 3 + c] = (float)R.m[r][c];
+    s->speed = (float)v.speed;
+    s->rpm = (float)v.rpm;
+    s->gear = v.gear - 1; /* CarView uses 0=R, 1=N, 2=first; the link uses −1/0/1 */
+    s->throttle = (float)car->controls.throttle;
+    s->brake = (float)car->controls.brake;
+    s->clutch = (float)(1.0 - car->controls.clutch); /* link: pedal pressed */
+    s->steer = (float)car->controls.steer;
+    s->dlong = (float)w->info[p].dlong;
+    s->dlat = (float)w->info[p].dlat;
+    s->track_length = cs->track->length_units;
+    double st[CAR_STATES];
+    car_get_state(car, st);
+    static const int rate_index[CAR_WHEELS] = {18, 24, 28, 32}; /* FUN_004a20d0 state cells */
+    for (int i = 0; i < CAR_WHEELS; i++) {
+        s->wheel_angle[i] = (float)v.wheel_spin[i];
+        s->wheel_rate[i] = (float)st[rate_index[i]];
+        s->wheel_susp[i] = (float)v.travel[i];
+    }
+    s->front_steer = (float)v.wheel_steer[0]; /* the dashboard angle (LF hub) */
+}
+
+/* The track renderer positions its segmented 3DO by the camera's dlong and heading. */
+static void clean_camera(CleanSim *cs, Vec3 eye, DriveState *s)
+{
+    TrackPos p;
+    int hint = cs->cam_hint;
+    double dlong = 0.0;
+    if (track_locate(cs->track, eye.x, eye.y, &hint, &p)) {
+        cs->cam_hint = hint;
+        dlong = p.dlong;
+        s->cam_dlong = (int32_t)(dlong / TRACK_UNIT);
+    }
+    if (track_point(cs->track, dlong, 0.0, &hint, &p)) {
+        s->cam_track_dir[0] = (float)p.dir[0];
+        s->cam_track_dir[1] = (float)p.dir[1];
+    }
 }
 
 /* ---- help box ---------------------------------------------------------------------------- */
@@ -299,7 +448,7 @@ static void help_draw(const Help *h, DrawList *dl, int sw, int sh)
 
 /* ---- pose helpers ---------------------------------------------------------------------- */
 
-static Xform pose_xform(const SimLinkState *s)
+static Xform pose_xform(const DriveState *s)
 {
     Xform x;
     for (int r = 0; r < 3; r++)
@@ -357,7 +506,7 @@ static void caranim_init(CarAnim *a, Library *lib, const Obj3D *obj, const char 
 }
 
 /* Overrides for this frame; `blend` (0..1) advances the spin angles towards the next tick. */
-static int caranim_update(CarAnim *a, const SimLinkState *s, float blend)
+static int caranim_update(CarAnim *a, const DriveState *s, float blend, double tick_hz)
 {
     int n = 0;
     for (int w = 0; w < 4; w++) {
@@ -369,7 +518,7 @@ static int caranim_update(CarAnim *a, const SimLinkState *s, float blend)
             o->obj = a->obj;
             o->node = a->wheel[w];
             o->mask = 1u << 4; /* spin about the axle */
-            o->param[4] = s->wheel_angle[w] + s->wheel_rate[w] * blend / 36.0f;
+            o->param[4] = (float)(s->wheel_angle[w] + s->wheel_rate[w] * blend / tick_hz);
             o->child = a->tyre[w][frame];
         }
         if (a->hub[w] != UINT32_MAX) {
@@ -400,27 +549,30 @@ int main(int argc, char **argv)
     const char *root = ".", *track = "daytona", *car = "lotus", *carset = "cars67";
     const char *capture = NULL, *simexe = NULL;
     int cartype = 5, frames = 0;
-    bool validation = false, demo = false;
+    bool validation = false, demo = false, bootstrap = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(argv[i], "--track") && i + 1 < argc) track = argv[++i];
         else if (!strcmp(argv[i], "--car") && i + 1 < argc) car = argv[++i];
         else if (!strcmp(argv[i], "--carset") && i + 1 < argc) carset = argv[++i];
         else if (!strcmp(argv[i], "--cartype") && i + 1 < argc) cartype = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--sim") && i + 1 < argc) simexe = argv[++i];
-        else if (!strcmp(argv[i], "--capture") && i + 1 < argc) capture = argv[++i];
+        else if (!strcmp(argv[i], "--bootstrap")) bootstrap = true;
+        else if (!strcmp(argv[i], "--sim") && i + 1 < argc) {
+            simexe = argv[++i];
+            bootstrap = true; /* an explicit simulation executable selects the bootstrap */
+        } else if (!strcmp(argv[i], "--capture") && i + 1 < argc) capture = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--validation")) validation = true;
         else if (!strcmp(argv[i], "--demo")) demo = true;
         else {
             fprintf(stderr, "usage: gpldrive [--root DIR] [--track NAME] [--car NAME --cartype N] "
-                            "[--sim PATH] [--frames N --capture out.png]\n");
+                            "[--bootstrap [--sim PATH]] [--frames N --capture out.png]\n");
             return 2;
         }
     }
     fs_set_root(root);
     char simpath[4096];
-    if (!simexe) {
+    if (bootstrap && !simexe) {
         const char *base = SDL_GetBasePath();
         snprintf(simpath, sizeof simpath, "%ssim32/gplsim", base ? base : "./");
         simexe = simpath;
@@ -457,18 +609,32 @@ int main(int argc, char **argv)
     }
 
     Sim sim = {0};
-    if (!sim_spawn(&sim, simexe, root, track, cartype))
+    CleanSim clean = {0};
+    if (bootstrap) {
+        if (!sim_spawn(&sim, simexe, root, track, cartype))
+            return 1;
+    } else if (!clean_init(&clean, root, track, cartype)) {
+        lib_destroy(app.lib);
         return 1;
+    }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        sim_stop(&sim);
+        if (bootstrap)
+            sim_stop(&sim);
+        else
+            clean_free(&clean);
+        lib_destroy(app.lib);
         return 1;
     }
     SDL_Window *win = SDL_CreateWindow("gpldrive", 1600, 900, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!win || !(app.vkr = vkr_create(win, validation))) {
         fprintf(stderr, "window/renderer: %s\n", SDL_GetError());
-        sim_stop(&sim);
+        if (bootstrap)
+            sim_stop(&sim);
+        else
+            clean_free(&clean);
+        lib_destroy(app.lib);
         return 1;
     }
 
@@ -483,25 +649,36 @@ int main(int argc, char **argv)
     CarAnim anim = {0};
     caranim_init(&anim, app.lib, carobj, car);
 
-    /* wait for the car to be on track */
-    printf("starting the simulation (%s)...\n", simexe);
-    while (!sim.link->ready) {
-        SDL_Event e;
-        while (SDL_PollEvent(&e))
-            if (e.type == SDL_EVENT_QUIT) {
-                sim_stop(&sim);
-                return 0;
+    /* Wait for the bootstrap to put the car on track; the clean engine is ready at init. */
+    if (bootstrap) {
+        printf("starting the simulation (%s)...\n", simexe);
+        while (!sim.link->ready) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e))
+                if (e.type == SDL_EVENT_QUIT) {
+                    sim_stop(&sim);
+                    return 0;
+                }
+            if (!sim_alive(&sim)) {
+                fprintf(stderr, "gplsim exited\n");
+                return 1;
             }
-        if (!sim_alive(&sim)) {
-            fprintf(stderr, "gplsim exited\n");
-            return 1;
+            SDL_Delay(20);
         }
-        SDL_Delay(20);
+    } else {
+        printf("clean simulation: %d Hz ticks, %d Hz physics, extended profile\n",
+               CLEAN_TICK_HZ, CLEAN_STEP_HZ);
     }
 
-    SimLinkState prev, cur;
-    sim_read(&sim, &cur);
+    DriveState prev, cur;
+    if (bootstrap) {
+        if (!sim_read(&sim, &cur))
+            cur = (DriveState){0};
+    } else {
+        clean_publish(&clean, 1.0, &cur);
+    }
     prev = cur;
+    const double tick_hz = bootstrap ? 36.0 : CLEAN_TICK_HZ;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
     Uint64 cur_time = last, fps_t0 = last;
     int camera = getenv("GPLDRIVE_CAMERA") ? atoi(getenv("GPLDRIVE_CAMERA")) : 0;
@@ -586,7 +763,7 @@ int main(int argc, char **argv)
         clutch = approach(clutch, keys[SDL_SCANCODE_SPACE] ? 1.0f : 0.0f, 6.0f, dt);
         uint32_t demo_buttons = 0;
         if (demo) { /* autopilot for tests: first gear, throttle, shift up near the limiter */
-            float t = cur.tick / 36.0f;
+            float t = (float)(cur.tick / tick_hz);
             static float shift_at = 0.0f;
             clutch = t < 1.5f ? 1.0f : t < 2.5f ? 1.0f - (t - 1.5f) : 0.0f;
             throttle = t < 1.5f ? 0.3f : 0.8f;
@@ -600,22 +777,44 @@ int main(int argc, char **argv)
             }
             steer = 0.0f;
         }
-        SimLinkControls *c = &sim.link->controls;
-        c->throttle = throttle;
-        c->brake = brake;
-        c->clutch = clutch;
-        c->steer = steer;
-        c->buttons = (keys[SDL_SCANCODE_A] ? SIMLINK_SHIFT_UP : 0) | (keys[SDL_SCANCODE_Z] ? SIMLINK_SHIFT_DOWN : 0) |
-                     demo_buttons;
-
-        /* newest snapshot; draw between the last two (one tick behind, smooth at any fps) */
-        SimLinkState s;
-        if (sim_read(&sim, &s) && s.tick != cur.tick) {
-            prev = cur;
-            cur = s;
-            cur_time = now;
+        ControlsInput in = {0};
+        in.throttle = throttle;
+        in.brake = brake;
+        in.clutch = clutch;
+        in.steer = steer;
+        in.h_gear = -1;
+        in.shift_up = (keys[SDL_SCANCODE_A] || (demo_buttons & SIMLINK_SHIFT_UP)) != 0;
+        in.shift_down = (keys[SDL_SCANCODE_Z] || (demo_buttons & SIMLINK_SHIFT_DOWN)) != 0;
+        const ControlsGates gates = {true, true, false};
+        float alpha;
+        if (bootstrap) {
+            SimLinkControls *c = &sim.link->controls;
+            c->throttle = throttle;
+            c->brake = brake;
+            c->clutch = clutch;
+            c->steer = steer;
+            c->buttons = in.shift_up ? SIMLINK_SHIFT_UP : 0;
+            if (in.shift_down)
+                c->buttons |= SIMLINK_SHIFT_DOWN;
+            DriveState s;
+            if (sim_read(&sim, &s) && s.tick != cur.tick) {
+                prev = cur;
+                cur = s;
+                cur_time = now;
+            }
+            alpha = fminf(1.0f, (float)(now - cur_time) / (float)freq * (float)tick_hz);
+        } else {
+            const ControlsInput *inputs[WORLD_MAX_CARS] = {NULL};
+            inputs[0] = &in;
+            int ran = race_world_advance(&clean.world, dt, 16, inputs, &gates);
+            if (ran > 0) {
+                prev = cur;
+                clean_publish(&clean, 1.0, &cur);
+                cur_time = now;
+            }
+            alpha = (float)race_world_alpha(&clean.world);
         }
-        float alpha = fminf(1.0f, (float)(now - cur_time) / (float)freq * 36.0f);
+        /* draw between the last two ticks (the bootstrap's link snapshots, the clean world's) */
         Xform pa = pose_xform(&prev), pb = pose_xform(&cur);
         Xform carx = pose_blend(&pa, &pb, alpha);
 
@@ -659,9 +858,13 @@ int main(int argc, char **argv)
 
         ctx.camera = eye;
         ctx.unlit = lighting_on; /* base colours: the renderer lights them */
-        sim.link->controls.camera[0] = eye.x;
-        sim.link->controls.camera[1] = eye.y;
-        sim.link->controls.camera[2] = eye.z;
+        if (bootstrap) {
+            sim.link->controls.camera[0] = eye.x;
+            sim.link->controls.camera[1] = eye.y;
+            sim.link->controls.camera[2] = eye.z;
+        } else {
+            clean_camera(&clean, eye, &cur);
+        }
         drawlist_reset(&dl);
         drawlist_reset(&hidden);
         ctx.hidden = NULL; /* the background never casts shadows */
@@ -680,7 +883,7 @@ int main(int argc, char **argv)
         }
         track_draw(&ctx, &dl, trackobj, &tv);
         ctx.overrides = anim.ov;
-        ctx.noverrides = caranim_update(&anim, &cur, alpha);
+        ctx.noverrides = caranim_update(&anim, &cur, alpha, tick_hz);
         /* The "shadow" entry point (a dark textured card fixed in the car frame) is not drawn:
          * it tilts with the body and cuts into the track; shadows come from the lighting. */
         obj_draw_node(&ctx, &dl, carobj, &carx, obj3d_handle(carobj, camera == 1 ? "cockpit" : "car"));
@@ -748,7 +951,10 @@ int main(int argc, char **argv)
         }
     }
 
-    sim_stop(&sim);
+    if (bootstrap)
+        sim_stop(&sim);
+    else
+        clean_free(&clean);
     drawlist_free(&dl);
     drawlist_free(&hidden);
     vkr_destroy(app.vkr);
